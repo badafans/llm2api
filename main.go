@@ -46,6 +46,14 @@ var streamHTTPClient = &http.Client{
 	Transport: newBaseTransport(),
 }
 
+// 拉取模型列表是管理面板的交互操作，不能像聊天请求那样挂 10 分钟。
+const modelsFetchTimeout = 10 * time.Second
+
+var modelsHTTPClient = &http.Client{
+	Timeout:   modelsFetchTimeout,
+	Transport: newBaseTransport(),
+}
+
 // ======================== SOCKS5 代理 ========================
 
 type Socks5Proxy struct {
@@ -362,13 +370,177 @@ func nextUpstreamAPIKeyIndex(name string, total int) int {
 	return idx
 }
 
+// KeyMode 取值：默认（空）为顺序循环，failover 为"故障后才切换"。
+const (
+	KeyModeRoundRobin = "round_robin"
+	KeyModeFailover   = "failover"
+)
+
+func upstreamKeyMode(upstream *UpstreamConfig) string {
+	if upstream != nil && strings.EqualFold(strings.TrimSpace(upstream.KeyMode), KeyModeFailover) {
+		return KeyModeFailover
+	}
+	return KeyModeRoundRobin
+}
+
+// stickyUpstreamKey 记录 failover 模式下当前固定的 Key（按上游名分组）。
+var (
+	stickyUpstreamKeyMu sync.Mutex
+	stickyUpstreamKey   = map[string]string{}
+)
+
+func upstreamStickyKey(name string) (string, bool) {
+	stickyUpstreamKeyMu.Lock()
+	defer stickyUpstreamKeyMu.Unlock()
+	key, ok := stickyUpstreamKey[effectiveUpstreamName(name)]
+	return key, ok
+}
+
+func setStickyUpstreamKey(name, key string) {
+	stickyUpstreamKeyMu.Lock()
+	stickyUpstreamKey[effectiveUpstreamName(name)] = key
+	stickyUpstreamKeyMu.Unlock()
+}
+
+func clearStickyUpstreamKeys() {
+	stickyUpstreamKeyMu.Lock()
+	stickyUpstreamKey = map[string]string{}
+	stickyUpstreamKeyMu.Unlock()
+}
+
+// advanceStickyUpstreamKey 在 failover 模式下把固定 Key 指向 failed 之后的第一把可用 Key。
+func advanceStickyUpstreamKey(name string, upstream *UpstreamConfig, failed string) {
+	if upstreamKeyMode(upstream) != KeyModeFailover {
+		return
+	}
+	valid := validUpstreamAPIKeys(name, upstream)
+	if len(valid) == 0 {
+		return
+	}
+	all := getUpstreamAPIKeys(upstream)
+	pos := -1
+	for i, k := range all {
+		if k == failed {
+			pos = i
+			break
+		}
+	}
+	for step := 1; step <= len(all); step++ {
+		cand := all[((pos+step)%len(all)+len(all))%len(all)]
+		for _, k := range valid {
+			if k == cand {
+				setStickyUpstreamKey(name, cand)
+				return
+			}
+		}
+	}
+	setStickyUpstreamKey(name, valid[0])
+}
+
 func selectUpstreamAPIKey(name string, upstream *UpstreamConfig) (string, int, []string) {
-	keys := getUpstreamAPIKeys(upstream)
+	keys := validUpstreamAPIKeys(name, upstream)
 	if len(keys) == 0 {
 		return "", -1, nil
 	}
+	if upstreamKeyMode(upstream) == KeyModeFailover {
+		// 固定模式：优先沿用当前 Key，只有它不可用了才换。
+		if sticky, ok := upstreamStickyKey(name); ok {
+			for i, k := range keys {
+				if k == sticky {
+					return k, i, keys
+				}
+			}
+		}
+		setStickyUpstreamKey(name, keys[0])
+		return keys[0], 0, keys
+	}
 	idx := nextUpstreamAPIKeyIndex(name, len(keys))
 	return keys[idx], idx, keys
+}
+
+// disabledUpstreamKeys 记录被上游以 401 拒绝的 Key（按上游名分组）。
+// 401 代表凭据本身失效，剔除后不再参与轮询；配置重新保存 / 重载时清空。
+// 402（余额 / 额度不足）不写入这里：它可能是临时的，按 429 的方式只在本轮换 Key。
+var (
+	disabledUpstreamKeysMu sync.Mutex
+	disabledUpstreamKeys   = map[string]map[string]struct{}{}
+)
+
+func markUpstreamAPIKeyDisabled(name, key string) {
+	name = effectiveUpstreamName(name)
+	disabledUpstreamKeysMu.Lock()
+	defer disabledUpstreamKeysMu.Unlock()
+	set := disabledUpstreamKeys[name]
+	if set == nil {
+		set = map[string]struct{}{}
+		disabledUpstreamKeys[name] = set
+	}
+	set[key] = struct{}{}
+}
+
+func upstreamAPIKeyDisabled(name, key string) bool {
+	name = effectiveUpstreamName(name)
+	disabledUpstreamKeysMu.Lock()
+	defer disabledUpstreamKeysMu.Unlock()
+	_, ok := disabledUpstreamKeys[name][key]
+	return ok
+}
+
+func clearDisabledUpstreamKeys() {
+	disabledUpstreamKeysMu.Lock()
+	disabledUpstreamKeys = map[string]map[string]struct{}{}
+	disabledUpstreamKeysMu.Unlock()
+}
+
+// validUpstreamAPIKeys 返回该上游当前可用的 Key（已剔除 401 / 402 拒绝的）。
+func validUpstreamAPIKeys(name string, upstream *UpstreamConfig) []string {
+	keys := getUpstreamAPIKeys(upstream)
+	if len(keys) == 0 {
+		return nil
+	}
+	disabledUpstreamKeysMu.Lock()
+	set := disabledUpstreamKeys[effectiveUpstreamName(name)]
+	disabledUpstreamKeysMu.Unlock()
+	if len(set) == 0 {
+		return keys
+	}
+	valid := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if _, bad := set[k]; bad {
+			continue
+		}
+		valid = append(valid, k)
+	}
+	return valid
+}
+
+// allUpstreamAPIKeysDisabled 表示上游配置了 Key，但全部被 401 剔除。
+// 用于在发请求前就直接返回失败，不再浪费一次注定失败的调用。
+func allUpstreamAPIKeysDisabled(name string, upstream *UpstreamConfig) bool {
+	return len(getUpstreamAPIKeys(upstream)) > 0 && len(validUpstreamAPIKeys(name, upstream)) == 0
+}
+
+// nextUntriedUpstreamAPIKey 在可用 Key 中挑一把本轮还没试过的（用于 402 的换 Key 重试）。
+func nextUntriedUpstreamAPIKey(name string, upstream *UpstreamConfig, tried map[string]struct{}) (string, int, []string, bool) {
+	keys := validUpstreamAPIKeys(name, upstream)
+	for i, k := range keys {
+		if _, used := tried[k]; used {
+			continue
+		}
+		return k, i, keys, true
+	}
+	return "", -1, keys, false
+}
+
+// maskAPIKey 只用于日志，保留首尾少量字符。
+func maskAPIKey(key string) string {
+	if key == "" {
+		return "(空)"
+	}
+	if len(key) <= 10 {
+		return "***"
+	}
+	return key[:6] + "…" + key[len(key)-4:]
 }
 
 func rotateUpstreamAPIKey(keys []string, current int) (string, int) {
@@ -387,6 +559,109 @@ func formatUpstreamAPIKeySlot(index int, total int) string {
 		return "0/0"
 	}
 	return fmt.Sprintf("%d/%d", index+1, total)
+}
+
+// 流式首字探测参数。
+const (
+	// firstByteTimeout：上游建立连接后多久还没有任何有效 data 行就断开重试。
+	firstByteTimeout = 60 * time.Second
+	// maxStreamProbeBytes：首字探测阶段最多缓冲多少字节（防止非 SSE 的错误体无限增长）。
+	maxStreamProbeBytes = 1 << 20
+	// streamEmptyRetryLimit：空流 / 首字超时允许重试的次数。
+	streamEmptyRetryLimit = 1
+)
+
+type streamProbe struct {
+	hasData  bool
+	timedOut bool
+	errBody  []byte
+}
+
+type multiReadCloser struct {
+	r io.Reader
+	c io.Closer
+}
+
+func (m *multiReadCloser) Read(p []byte) (int, error) { return m.r.Read(p) }
+func (m *multiReadCloser) Close() error               { return m.c.Close() }
+
+// prefetchStreamStart 在把流交给下游 handler 之前，读到第一个有效 data 行。
+// 目的：
+//
+//	① 上游返回 200 但内容是 JSON 错误体（不是 SSE）时识别出来；
+//	② 上游 200 后直接关闭、一个 data 行都没有时识别为空流；
+//	③ 超过 firstByteTimeout 仍无首字时主动断开。
+//
+// 返回的 ReadCloser 已把探测期间读到的字节放回头部，调用方照常读取。
+func prefetchStreamStart(rc io.ReadCloser) (io.ReadCloser, streamProbe) {
+	return prefetchStreamStartWithTimeout(rc, firstByteTimeout)
+}
+
+func prefetchStreamStartWithTimeout(rc io.ReadCloser, timeout time.Duration) (io.ReadCloser, streamProbe) {
+	br := bufio.NewReaderSize(rc, 64*1024)
+	var buf bytes.Buffer
+	var timedOut atomic.Bool
+	watchdog := time.AfterFunc(timeout, func() {
+		timedOut.Store(true)
+		rc.Close()
+	})
+	defer watchdog.Stop()
+
+	wrap := func() io.ReadCloser {
+		return &multiReadCloser{r: io.MultiReader(bytes.NewReader(buf.Bytes()), br), c: rc}
+	}
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			buf.Write(line)
+			trimmed := bytes.TrimSpace(line)
+			if payload, ok := bytes.CutPrefix(trimmed, []byte("data: ")); ok {
+				payload = bytes.TrimSpace(payload)
+				if len(payload) > 0 && !bytes.Equal(payload, []byte("[DONE]")) {
+					return wrap(), streamProbe{hasData: true}
+				}
+			}
+			if buf.Len() > maxStreamProbeBytes {
+				return wrap(), streamProbe{errBody: append([]byte(nil), buf.Bytes()...)}
+			}
+		}
+		if err != nil {
+			if timedOut.Load() {
+				return wrap(), streamProbe{timedOut: true}
+			}
+			body := buf.Bytes()
+			if looksLikeJSONErrorBody(body) {
+				return wrap(), streamProbe{errBody: append([]byte(nil), body...)}
+			}
+			return wrap(), streamProbe{}
+		}
+	}
+}
+
+// looksLikeJSONErrorBody 判断响应体是否形如 {"error":{...}}。
+func looksLikeJSONErrorBody(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var payload map[string]any
+	if json.Unmarshal(trimmed, &payload) != nil {
+		return false
+	}
+	_, ok := payload["error"]
+	return ok
+}
+
+// upstreamKeysErrorBody 生成"所有 Key 都不可用"时回给下游的明确错误体。
+func upstreamKeysErrorBody(status int, message string) []byte {
+	b, _ := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"message": message,
+			"type":    "upstream_error",
+			"code":    status,
+		},
+	})
+	return b
 }
 
 func waitForRetry(ctx context.Context, baseDelay time.Duration) error {
@@ -458,6 +733,7 @@ func sameUpstreamConfig(a, b *UpstreamConfig) bool {
 		a.APIKey == b.APIKey &&
 		a.APIType == b.APIType &&
 		a.ResponsesReasoningFormat == b.ResponsesReasoningFormat &&
+		a.KeyMode == b.KeyMode &&
 		sameStringSlice(a.CustomModels, b.CustomModels)
 }
 
@@ -486,6 +762,12 @@ func normalizeSingleUpstream(cfg *UpstreamConfig) bool {
 		cfg.APIType = UpstreamOpenAI
 	}
 	cfg.ResponsesReasoningFormat = strings.TrimSpace(cfg.ResponsesReasoningFormat)
+	switch strings.ToLower(strings.TrimSpace(cfg.KeyMode)) {
+	case KeyModeFailover:
+		cfg.KeyMode = KeyModeFailover
+	default:
+		cfg.KeyMode = "" // 默认顺序循环，保持配置文件干净
+	}
 	if len(cfg.CustomModels) > 0 {
 		cleaned := make([]string, 0, len(cfg.CustomModels))
 		for _, model := range cfg.CustomModels {
@@ -561,12 +843,19 @@ func fetchModelsFromUpstream(name string, cfg *UpstreamConfig) ([]ModelInfo, err
 	if len(apiKeys) == 0 {
 		apiKeys = []string{""}
 	}
+	// 整个拉取过程（含多 Key 轮换）共用一个 10 秒预算，避免上游不响应时页面一直转圈。
+	ctx, cancel := context.WithTimeout(context.Background(), modelsFetchTimeout)
+	defer cancel()
 	start := nextUpstreamAPIKeyIndex(name, len(apiKeys))
 	var lastErr error
 	for i := 0; i < len(apiKeys); i++ {
+		if ctx.Err() != nil {
+			lastErr = fmt.Errorf("拉取模型列表超时（%s）", modelsFetchTimeout)
+			break
+		}
 		apiKeyIndex := (start + i) % len(apiKeys)
 		apiKey := apiKeys[apiKeyIndex]
-		req, err := http.NewRequest("GET", endpoint, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -579,9 +868,13 @@ func fetchModelsFromUpstream(name string, cfg *UpstreamConfig) ([]ModelInfo, err
 				req.Header.Set("Authorization", "Bearer "+apiKey)
 			}
 		}
-		resp, err := httpClient.Do(req)
+		resp, err := modelsHTTPClient.Do(req)
 		if err != nil {
 			lastErr = err
+			if ctx.Err() != nil {
+				lastErr = fmt.Errorf("拉取模型列表超时（%s）", modelsFetchTimeout)
+				break
+			}
 			continue
 		}
 		body, _ := io.ReadAll(resp.Body)
@@ -657,9 +950,67 @@ func resolveUpstream(name string) (string, *UpstreamConfig) {
 	return resolvedName, nil
 }
 
+// 上游可达性探测（仅 TCP 拨号，结果缓存 30 秒，避免 /health 频繁请求打爆上游）。
+const healthCacheTTL = 30 * time.Second
+
+var (
+	healthCacheMu sync.Mutex
+	healthCacheAt time.Time
+	healthCache   map[string]bool
+)
+
+func upstreamReachability() map[string]bool {
+	healthCacheMu.Lock()
+	if healthCache != nil && time.Since(healthCacheAt) < healthCacheTTL {
+		cached := healthCache
+		healthCacheMu.Unlock()
+		return cached
+	}
+	healthCacheMu.Unlock()
+
+	upstreams := getConfiguredUpstreams()
+	result := make(map[string]bool, len(upstreams))
+	for name, cfg := range upstreams {
+		if cfg == nil || cfg.BaseURL == "" {
+			result[name] = false
+			continue
+		}
+		result[name] = dialUpstreamHost(cfg.BaseURL)
+	}
+
+	healthCacheMu.Lock()
+	healthCache = result
+	healthCacheAt = time.Now()
+	healthCacheMu.Unlock()
+	return result
+}
+
+// dialUpstreamHost 只做 TCP 连接，不发送请求，也不计费。
+// 注意：走 SOCKS5 代理的别名，直连探测可能失败，此处反映的是网关到上游地址的可达性。
+func dialUpstreamHost(baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := u.Host
+	if u.Port() == "" {
+		port := "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+		host = net.JoinHostPort(u.Hostname(), port)
+	}
+	conn, err := net.DialTimeout("tcp", host, 3*time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
 func countConfiguredModels() int {
 	upstreams := getConfiguredUpstreams()
-	seen := map[string]struct{}{}
+	seen := make(map[string]struct{}, 8)
 	for _, cfg := range upstreams {
 		for _, m := range cfg.CustomModels {
 			trimmed := strings.TrimSpace(m)
@@ -943,6 +1294,10 @@ type UpstreamConfig struct {
 	APIType                  UpstreamType `json:"api_type"`
 	CustomModels             []string     `json:"custom_models,omitempty"`
 	ResponsesReasoningFormat string       `json:"responses_reasoning_format,omitempty"`
+	// KeyMode 控制多 Key 的使用方式：
+	//   "" / "round_robin"（默认）：每请求按顺序轮换下一把；
+	//   "failover"：固定用当前这把，只有它失败（401/402/429/5xx）才切到下一把并固定下来。
+	KeyMode string `json:"key_mode,omitempty"`
 	// DisableAnthropicAutoCache 关闭「Anthropic 上游自动 prompt caching」。
 	// 默认关闭(false)即启用自动缓存：请求顶层注入 cache_control，
 	// 由上游自动把断点放到最后一个可缓存块并随对话前移。
@@ -1039,10 +1394,12 @@ type ResponsesAPIRequest struct {
 	Tools             []ResponsesTool `json:"tools,omitempty"`
 	ToolChoice        any             `json:"tool_choice,omitempty"`
 	ParallelToolCalls *bool           `json:"parallel_tool_calls,omitempty"`
-	Stop              any             `json:"stop,omitempty"`
-	User              string          `json:"user,omitempty"`
-	StreamOptions     any             `json:"stream_options,omitempty"`
-	Metadata          any             `json:"metadata,omitempty"`
+	// PromptCacheKey 是 Codex 等客户端用于缓存路由的标识，原样转给 Chat 上游。
+	PromptCacheKey string `json:"prompt_cache_key,omitempty"`
+	Stop           any    `json:"stop,omitempty"`
+	User           string `json:"user,omitempty"`
+	StreamOptions  any    `json:"stream_options,omitempty"`
+	Metadata       any    `json:"metadata,omitempty"`
 }
 
 type ResponsesTool struct {
@@ -1183,6 +1540,10 @@ func applyConfig(cfg AppConfig) bool {
 	for name, upstream := range cfg.Upstreams {
 		upstreamCfgs[name] = cloneUpstreamConfig(upstream)
 	}
+	// 配置（重新）应用时清空 401 黑名单与 failover 固定 Key：
+	// 用户可能已经修正或替换了 Key。
+	clearDisabledUpstreamKeys()
+	clearStickyUpstreamKeys()
 
 	socks5Mu.Lock()
 	if cfg.Socks5Proxies != nil {
@@ -1314,6 +1675,29 @@ func loadTokenStats() {
 	tokenStatsMu.Unlock()
 }
 
+// statsSaveSignal 用于把多次落盘请求合并成一次写入：
+// 每个请求都启动一个 goroutine 并发写同一个文件，既浪费也可能写出损坏内容。
+var statsSaveSignal = make(chan struct{}, 1)
+
+func scheduleSaveTokenStats() {
+	select {
+	case statsSaveSignal <- struct{}{}:
+	default: // 已有待处理的写入
+	}
+}
+
+func startStatsSaver() {
+	go func() {
+		for range statsSaveSignal {
+			saveTokenStats()
+		}
+	}()
+}
+
+// statsFileMu 串行化落盘：后台合并写入与手动保存（清空统计）可能同时发生，
+// 两个写入者共用同一个临时文件名。
+var statsFileMu sync.Mutex
+
 func saveTokenStats() {
 	tokenStatsMu.Lock()
 	data, err := json.MarshalIndent(tokenStats, "", "  ")
@@ -1321,7 +1705,18 @@ func saveTokenStats() {
 	if err != nil {
 		return
 	}
-	os.WriteFile(tokenStatsPath, data, 0644)
+	statsFileMu.Lock()
+	defer statsFileMu.Unlock()
+	// 先写临时文件再改名：写到一半崩溃或并发替换都不会留下半截 JSON。
+	tmp := tokenStatsPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		log.Printf("写入 Token 统计失败: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, tokenStatsPath); err != nil {
+		log.Printf("替换 Token 统计文件失败: %v", err)
+		os.Remove(tmp)
+	}
 }
 
 func recordTokenUsage(model string, promptTokens, completionTokens, totalTokens int64) {
@@ -1341,7 +1736,7 @@ func recordTokenUsage(model string, promptTokens, completionTokens, totalTokens 
 	dms.CompletionTokens += completionTokens
 	dms.TotalTokens += totalTokens
 	tokenStatsMu.Unlock()
-	go saveTokenStats()
+	scheduleSaveTokenStats()
 }
 
 // recordUsageFromMap 从 usage map 中提取 token 计数并记录统计。
@@ -1844,10 +2239,12 @@ func blocksHaveCacheControl(blocks any) bool {
 // 官方 API 及多数透传中转直接丢弃，命中率恒为 0（这正是旧实现无法命中缓存的原因）。
 //
 // prompt 前缀顺序为 tools → system → messages，上限 4 个断点。本函数最多打 3 个：
-//   ① tools 末尾  —— 工具定义独立成一段缓存；system 偶尔带时间戳等变化时，tools 仍命中；
-//   ② system 末尾 —— 覆盖 tools+system 整段最大静态前缀（最大收益点）；
-//   ③ 最后一条 message 末尾 —— 把当前轮的完整历史写入缓存，下一轮按前缀增量命中，
-//      多轮对话每轮几乎全量 cache_read。
+//
+//	① tools 末尾  —— 工具定义独立成一段缓存；system 偶尔带时间戳等变化时，tools 仍命中；
+//	② system 末尾 —— 覆盖 tools+system 整段最大静态前缀（最大收益点）；
+//	③ 最后一条 message 末尾 —— 把当前轮的完整历史写入缓存，下一轮按前缀增量命中，
+//	   多轮对话每轮几乎全量 cache_read。
+//
 // 仅在请求尚无任何断点时调用（见 anthropicReqHasCacheControl），不与客户端自管缓存冲突。
 func injectAnthropicCacheBreakpoint(req map[string]any) {
 	// ③ 对话末尾：最后一条 message 的最后一个 content block。
@@ -3349,12 +3746,83 @@ func callPreparedUpstream(ctx context.Context, preparedBody []byte, upstreamName
 	return callPreparedUpstreamE(ctx, preparedBody, upstreamName, modelID, clientAPI, upstream, proxyAddr, clientHeaders, getUpstreamEndpoint, rawResponse...)
 }
 
+// ======================== 重试期间配置热刷新 ========================
+
+// retryTarget 是按最新配置重新解析出的请求目标。
+type retryTarget struct {
+	UpstreamName string
+	Upstream     *UpstreamConfig
+	ModelID      string
+	ProxyAddr    string
+	Body         []byte
+	ContentType  string
+}
+
+// retryRefresher 在每次重试前重新读取别名配置：切换上游 / 模型 / 代理后，
+// 下一次重试立即使用最新配置；别名被删除时返回 errRetryAliasGone 终止重试。
+type retryRefresher func() (retryTarget, error)
+
+var (
+	errRetryAliasGone    = errors.New("model alias no longer configured")
+	errRetryUpstreamGone = errors.New("upstream no longer available")
+)
+
+// resolveAliasForRetry 重新读取客户端请求名对应的别名。
+func resolveAliasForRetry(clientModel string) (string, ModelAlias, string, *UpstreamConfig, bool) {
+	m := strings.TrimSpace(clientModel)
+	configMu.RLock()
+	alias, ok := modelAlias[m]
+	configMu.RUnlock()
+	if !ok || alias.TargetModel == "" {
+		return "", alias, "", nil, false
+	}
+	target := alias.TargetModel
+	upstreamName, upstream := resolveUpstream(alias.Upstream)
+	return target, alias, upstreamName, upstream, true
+}
+
+// retryAbortResponse 生成重试因配置变化而中止时返回给下游的错误体。
+func retryAbortResponse(clientAPI string, err error) ([]byte, int) {
+	status := http.StatusInternalServerError
+	errType := "server_error"
+	message := err.Error()
+	if errors.Is(err, errRetryAliasGone) {
+		status = http.StatusBadRequest
+		errType = "invalid_request_error"
+		message = "model not found; only configured aliases are accepted"
+	} else if errors.Is(err, errRetryUpstreamGone) {
+		errType = "invalid_request_error"
+		message = "upstream not configured"
+	}
+	var body []byte
+	if clientAPI == "messages" {
+		body, _ = json.Marshal(map[string]any{"type": "error", "error": map[string]any{"type": errType, "message": message}})
+	} else {
+		body, _ = json.Marshal(map[string]any{"error": map[string]any{"message": message, "type": errType}})
+	}
+	return body, status
+}
+
+// retryTargetChanged 判断刷新后的目标是否换了上游（或上游 Key 配置有变），
+// 需要按新上游重新选 Key。
+func retryTargetChanged(oldName string, oldUpstream *UpstreamConfig, t retryTarget) bool {
+	if t.UpstreamName != oldName || oldUpstream == nil || t.Upstream == nil {
+		return true
+	}
+	return t.Upstream.APIKey != oldUpstream.APIKey || t.Upstream.KeyMode != oldUpstream.KeyMode
+}
+
 // callPreparedUpstreamE 与 callPreparedUpstream 相同，但允许调用方指定端点选择函数，
 // 用于图片生成（/images/generations）等需要转发到非 chat/completions 端点的场景。
 // endpointFn 每轮重试都会基于当前 newest upstream 重新计算，配置热更新后同样生效。
 // bodyFn 可注入每轮重试时重建 body / content-type 的夹具（如 multipart 改写）。
 func callPreparedUpstreamE(ctx context.Context, preparedBody []byte, upstreamName, modelID, clientAPI string, upstream *UpstreamConfig, proxyAddr string, clientHeaders http.Header, endpointFn func(*UpstreamConfig) string, rawResponse ...bool) ([]byte, int, http.Header, error) {
-	return callPreparedUpstreamEF(ctx, preparedBody, upstreamName, modelID, clientAPI, upstream, proxyAddr, clientHeaders, endpointFn, nil, rawResponse...)
+	return callPreparedUpstreamEFR(ctx, preparedBody, upstreamName, modelID, clientAPI, upstream, proxyAddr, clientHeaders, endpointFn, nil, nil, rawResponse...)
+}
+
+// callPreparedUpstreamEF 保留旧签名（不带重试刷新），供图片接口与测试使用。
+func callPreparedUpstreamEF(ctx context.Context, preparedBody []byte, upstreamName, modelID, clientAPI string, upstream *UpstreamConfig, proxyAddr string, clientHeaders http.Header, endpointFn func(*UpstreamConfig) string, fixture *bodyFixture, rawResponse ...bool) ([]byte, int, http.Header, error) {
+	return callPreparedUpstreamEFR(ctx, preparedBody, upstreamName, modelID, clientAPI, upstream, proxyAddr, clientHeaders, endpointFn, fixture, nil, rawResponse...)
 }
 
 // bodyFixture 描述每轮请求的 body 重建方式。contentType 为 multipart 等非 json
@@ -3364,16 +3832,56 @@ type bodyFixture struct {
 	buildBody   func() ([]byte, error)
 }
 
-// callPreparedUpstreamEF 是 callPreparedUpstreamE 的泛化版，支持 body 夹具。
-func callPreparedUpstreamEF(ctx context.Context, preparedBody []byte, upstreamName, modelID, clientAPI string, upstream *UpstreamConfig, proxyAddr string, clientHeaders http.Header, endpointFn func(*UpstreamConfig) string, fixture *bodyFixture, rawResponse ...bool) ([]byte, int, http.Header, error) {
+// callPreparedUpstreamEFR 是 callPreparedUpstreamE 的泛化版，支持 body 夹具与重试刷新。
+// refresh 非空时，每次重试前都会重新解析别名（切换模型 / 上游 / 代理后立即生效，
+// 别名被删除则立即返回错误，不再继续重试）。
+func callPreparedUpstreamEFR(ctx context.Context, preparedBody []byte, upstreamName, modelID, clientAPI string, upstream *UpstreamConfig, proxyAddr string, clientHeaders http.Header, endpointFn func(*UpstreamConfig) string, fixture *bodyFixture, refresh retryRefresher, rawResponse ...bool) ([]byte, int, http.Header, error) {
 	if upstream == nil || upstream.BaseURL == "" {
 		return nil, 500, nil, fmt.Errorf("upstream not configured")
 	}
+	if allUpstreamAPIKeysDisabled(upstreamName, upstream) {
+		log.Printf("[upstream unauthorized] api=%s upstream=%s model=%s all keys already rejected with 401", clientAPI, effectiveUpstreamName(upstreamName), modelID)
+		return upstreamKeysErrorBody(http.StatusUnauthorized, "all upstream api keys were rejected with 401; check the configured api_key values"), http.StatusUnauthorized, nil, fmt.Errorf("upstream error: all api keys rejected (401)")
+	}
 
 	apiKey, apiKeyIndex, apiKeys := selectUpstreamAPIKey(upstreamName, upstream)
+	// 本轮请求内已返回过 402 的 Key，用于避免对同一把 Key 反复重试。
+	triedPaymentKeys := map[string]struct{}{}
 	retryDelay := 1 * time.Second
 	proxyLabel := modelProxyLabel(proxyAddr)
 	ip := clientIPFromContext(ctx)
+	firstAttempt := true
+	skipRefresh := false
+	var pendingWait time.Duration
+	var refreshedContentType string
+	// applyRefresh 在重试前按最新配置刷新别名目标（模型 / 上游 / 代理）。
+	applyRefresh := func() (upstreamChanged bool, targetChanged bool, rerr error) {
+		t, err := refresh()
+		if err != nil {
+			return false, false, err
+		}
+		upstreamChanged = retryTargetChanged(upstreamName, upstream, t)
+		targetChanged = upstreamChanged || t.ModelID != modelID || t.ProxyAddr != proxyAddr
+		upstreamName, upstream, modelID, proxyAddr = t.UpstreamName, t.Upstream, t.ModelID, t.ProxyAddr
+		if len(t.Body) > 0 {
+			preparedBody = t.Body
+		}
+		refreshedContentType = t.ContentType
+		proxyLabel = modelProxyLabel(proxyAddr)
+		if upstreamChanged {
+			triedPaymentKeys = map[string]struct{}{}
+			apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
+		}
+		if targetChanged {
+			log.Printf("[upstream retry refreshed] api=%s ip=%s upstream=%s model=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
+		}
+		return upstreamChanged, targetChanged, nil
+	}
+	abortOnRefreshErr := func(rerr error) ([]byte, int, http.Header, error) {
+		log.Printf("[upstream retry abort] api=%s ip=%s upstream=%s model=%s reason=%v", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, rerr)
+		abortBody, abortStatus := retryAbortResponse(clientAPI, rerr)
+		return abortBody, abortStatus, nil, rerr
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -3381,10 +3889,26 @@ func callPreparedUpstreamEF(ctx context.Context, preparedBody []byte, upstreamNa
 			return nil, 0, nil, ctx.Err()
 		default:
 		}
+		if refresh != nil && !firstAttempt && !skipRefresh {
+			if _, _, rerr := applyRefresh(); rerr != nil {
+				return abortOnRefreshErr(rerr)
+			}
+		}
+		skipRefresh = false
+		firstAttempt = false
+		if pendingWait > 0 {
+			if err := waitForRetry(ctx, pendingWait); err != nil {
+				return nil, 0, nil, err
+			}
+			pendingWait = 0
+		}
 		// body: 每轮重试重建（fixture 可能依赖当前 upstream）
 		reqBody := preparedBody
 		contentType := "application/json"
-		if fixture != nil && fixture.buildBody != nil {
+		if refreshedContentType != "" {
+			contentType = refreshedContentType
+		}
+		if fixture != nil && fixture.buildBody != nil && refreshedContentType == "" {
 			rebuilt, err := fixture.buildBody()
 			if err != nil {
 				return nil, 500, nil, err
@@ -3396,6 +3920,11 @@ func callPreparedUpstreamEF(ctx context.Context, preparedBody []byte, upstreamNa
 		}
 		up, err := buildUpstreamRequestCT(endpointFn(upstream), apiKey, reqBody, upstream, clientHeaders, contentType)
 		if err != nil {
+			if refresh != nil {
+				pendingWait = retryDelay
+				retryDelay = 1 * time.Second
+				continue
+			}
 			if err := waitForRetry(ctx, retryDelay); err != nil {
 				return nil, 0, nil, err
 			}
@@ -3420,6 +3949,11 @@ func callPreparedUpstreamEF(ctx context.Context, preparedBody []byte, upstreamNa
 		up = up.WithContext(ctx)
 		resp, err := c.Do(up)
 		if err != nil {
+			if refresh != nil {
+				pendingWait = retryDelay
+				retryDelay = 1 * time.Second
+				continue
+			}
 			if err := waitForRetry(ctx, retryDelay); err != nil {
 				return nil, 0, nil, err
 			}
@@ -3453,13 +3987,76 @@ func callPreparedUpstreamEF(ctx context.Context, preparedBody []byte, upstreamNa
 		}
 		errBody, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		if resp.StatusCode == http.StatusUnauthorized {
+			// 401 表示这把 Key 已失效：从轮询中剔除并立刻换下一把重试，
+			// 不把 401 暴露给下游；只有所有 Key 都被拒时才向下游返回 401。
+			markUpstreamAPIKeyDisabled(upstreamName, apiKey)
+			remaining := validUpstreamAPIKeys(upstreamName, upstream)
+			log.Printf("[upstream key disabled] api=%s ip=%s upstream=%s model=%s key=%s status=401 remaining=%d", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, maskAPIKey(apiKey), len(remaining))
+			if len(remaining) > 0 {
+				advanceStickyUpstreamKey(upstreamName, upstream, apiKey)
+				apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
+				continue
+			}
+			if refresh != nil {
+				upstreamChanged, _, rerr := applyRefresh()
+				if rerr != nil {
+					return abortOnRefreshErr(rerr)
+				}
+				if upstreamChanged {
+					skipRefresh = true
+					continue
+				}
+			}
+			log.Printf("[upstream unauthorized] api=%s ip=%s upstream=%s model=%s all keys rejected with 401, returning 401 downstream", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
+			errBody = upstreamKeysErrorBody(resp.StatusCode, "all upstream api keys were rejected with 401; check the configured api_key values")
+			return errBody, resp.StatusCode, resp.Header.Clone(), fmt.Errorf("upstream error: all api keys rejected (401)")
+		}
+		if resp.StatusCode == http.StatusPaymentRequired {
+			// 402（余额 / 额度不足）按 429 的方式处理：不永久剔除 Key，
+			// 只在本轮请求内换一把还没试过的 Key 立即重试。
+			// 与 429 的区别是不做无限等待——所有 Key 都 402 时直接返回下游，
+			// 否则客户端会一直挂到超时（余额不足不会在几十秒内自行恢复）。
+			triedPaymentKeys[apiKey] = struct{}{}
+			if nextKey, nextIdx, nextKeys, ok := nextUntriedUpstreamAPIKey(upstreamName, upstream, triedPaymentKeys); ok {
+				log.Printf("[upstream payment required] api=%s ip=%s upstream=%s model=%s key=%s status=402, trying next key", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, maskAPIKey(apiKey))
+				apiKey, apiKeyIndex, apiKeys = nextKey, nextIdx, nextKeys
+				setStickyUpstreamKey(upstreamName, nextKey)
+				continue
+			}
+			if refresh != nil {
+				upstreamChanged, _, rerr := applyRefresh()
+				if rerr != nil {
+					return abortOnRefreshErr(rerr)
+				}
+				if upstreamChanged {
+					skipRefresh = true
+					continue
+				}
+			}
+			log.Printf("[upstream payment required] api=%s ip=%s upstream=%s model=%s all keys returned 402, returning 402 downstream", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
+			errBody = upstreamKeysErrorBody(resp.StatusCode, "all upstream api keys have insufficient balance or quota (402)")
+			return errBody, resp.StatusCode, resp.Header.Clone(), fmt.Errorf("upstream error: insufficient balance or quota (402)")
+		}
 		if shouldRetryUpstreamStatus(resp.StatusCode) {
 			log.Printf("[upstream retry] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s status=%d retry_after=%q body=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel, resp.StatusCode, resp.Header.Get("Retry-After"), string(errBody))
 			manyKeys := len(apiKeys) > 1
 			if manyKeys {
 				// 多 key：429/5xx 时立即切到下一把 key 轮询，不退避、不等待
 				apiKey, apiKeyIndex = rotateUpstreamAPIKey(apiKeys, apiKeyIndex)
-			} else {
+				setStickyUpstreamKey(upstreamName, apiKey)
+			}
+			if refresh != nil {
+				if manyKeys {
+					retryDelay = 1 * time.Second
+				} else {
+					// 单 key：按指数退避；先进入下一轮刷新配置，再等待
+					pendingWait = retryDelay
+					retryDelay = nextRetryDelay(retryDelay)
+				}
+				continue
+			}
+			if !manyKeys {
 				// 单 key：按指数退避，下一轮用更长的退避等待
 				if err := waitForRetry(ctx, retryDelay); err != nil {
 					return nil, 0, nil, err
@@ -3474,7 +4071,7 @@ func callPreparedUpstreamEF(ctx context.Context, preparedBody []byte, upstreamNa
 			upstreamName, upstream = newUpstreamName, newUpstream
 			if manyKeys {
 				// 多 key：沿用 rotate 选定的 key，不重新按游标选（保留 429 切 key 的意图）
-				apiKeys = getUpstreamAPIKeys(upstream)
+				apiKeys = validUpstreamAPIKeys(upstreamName, upstream)
 			} else {
 				// 单 key：按指数退避，下一轮用更长的退避等待
 				apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
@@ -3496,6 +4093,11 @@ func callPreparedUpstreamEF(ctx context.Context, preparedBody []byte, upstreamNa
 // 响应整体原样透传（不做任何 JSON 改写），body 按内存读取，复用现有
 // key 轮换 / 退避重试 / socks5 代理体系。
 func callImagesUpstream(ctx context.Context, reqBody []byte, upstreamName, modelID string, upstream *UpstreamConfig, proxyAddr string, clientHeaders http.Header) ([]byte, int, http.Header, error) {
+	return callImagesUpstreamR(ctx, reqBody, upstreamName, modelID, upstream, proxyAddr, clientHeaders, nil)
+}
+
+// callImagesUpstreamR 与 callImagesUpstream 相同，额外支持重试前按最新配置刷新目标。
+func callImagesUpstreamR(ctx context.Context, reqBody []byte, upstreamName, modelID string, upstream *UpstreamConfig, proxyAddr string, clientHeaders http.Header, refresh retryRefresher) ([]byte, int, http.Header, error) {
 	if upstream == nil || upstream.BaseURL == "" {
 		return nil, 500, nil, fmt.Errorf("upstream not configured")
 	}
@@ -3512,7 +4114,7 @@ func callImagesUpstream(ctx context.Context, reqBody []byte, upstreamName, model
 		return nil, http.StatusInternalServerError, nil, err
 	}
 	// rawResponse=true: 图片接口的响应结构与 chat 不同，不做 convertResponse 改写
-	return callPreparedUpstreamE(ctx, marshaled, upstreamName, modelID, "images", upstream, proxyAddr, clientHeaders, getUpstreamImagesEndpoint, true)
+	return callPreparedUpstreamEFR(ctx, marshaled, upstreamName, modelID, "images", upstream, proxyAddr, clientHeaders, getUpstreamImagesEndpoint, nil, refresh, true)
 }
 
 // callImagesEditsUpstream 转发 OpenAI 图片编辑请求到上游 /images/edits。
@@ -3520,29 +4122,35 @@ func callImagesUpstream(ctx context.Context, reqBody []byte, upstreamName, model
 // 这里把原始 multipart body 中的 model 字段改写为目标模型名后重建 multipart，
 // 其余字段（image、mask、prompt、n、size、response_format 等）原样保留。
 // Content-Type 带上 multipart boundary，响应整体原样透传。
-func callImagesEditsUpstream(ctx context.Context, reqBody []byte, contentType string, upstreamName, modelID string, upstream *UpstreamConfig, proxyAddr string, clientHeaders http.Header) ([]byte, int, http.Header, error) {
+func callImagesEditsUpstream(ctx context.Context, reqBody []byte, contentType string, upstreamName, modelID string, upstream *UpstreamConfig, proxyAddr string, clientHeaders http.Header, refresh retryRefresher) ([]byte, int, http.Header, error) {
 	if upstream == nil || upstream.BaseURL == "" {
 		return nil, 500, nil, fmt.Errorf("upstream not configured")
 	}
 	if upstream.APIType != UpstreamOpenAI {
 		return nil, http.StatusNotImplemented, nil, fmt.Errorf("upstream %q (api_type=%s) does not support image editing; only openai-type upstreams can serve /v1/images/edits", upstreamName, upstream.APIType)
 	}
-	if !strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
-		return nil, http.StatusBadRequest, nil, fmt.Errorf("invalid content type: /v1/images/edits requires multipart/form-data")
+	rebuilt, newCT, err := rebuildImagesEditsBody(reqBody, contentType, modelID)
+	if err != nil {
+		return nil, http.StatusBadRequest, nil, err
 	}
+	return callPreparedUpstreamEFR(ctx, rebuilt, upstreamName, modelID, "images-edit", upstream, proxyAddr, clientHeaders, getUpstreamImagesEditsEndpoint,
+		&bodyFixture{contentType: newCT, buildBody: func() ([]byte, error) {
+			return rebuilt, nil
+		}}, refresh, true)
+}
 
-	// 解析 multipart（保留原始字节），替换 model 字段后重建。
-	// 为兼容内存，文件字段也先读入内存（与 chat 的 10MB 限制一致，edits 图片通常远小于此）。
-	origCT := contentType
-	if idx := strings.Index(origCT, ";"); idx >= 0 {
-		origCT = origCT[:idx]
+// rebuildImagesEditsBody 解析 multipart 请求，把 model 字段改写为目标模型后重建。
+// 文件字段保留原 filename / content-type，其余字段原样写回。
+func rebuildImagesEditsBody(reqBody []byte, contentType, modelID string) ([]byte, string, error) {
+	if !strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
+		return nil, "", fmt.Errorf("invalid content type: /v1/images/edits requires multipart/form-data")
 	}
 	boundary := ""
 	if idx := strings.Index(contentType, "boundary="); idx >= 0 {
 		boundary = strings.Trim(strings.TrimSpace(contentType[idx+len("boundary="):]), `"`)
 	}
 	if boundary == "" {
-		return nil, http.StatusBadRequest, nil, fmt.Errorf("invalid multipart boundary in content-type")
+		return nil, "", fmt.Errorf("invalid multipart boundary in content-type")
 	}
 
 	mr := multipart.NewReader(bytes.NewReader(reqBody), boundary)
@@ -3555,17 +4163,17 @@ func callImagesEditsUpstream(ctx context.Context, reqBody []byte, contentType st
 			break
 		}
 		if err != nil {
-			return nil, http.StatusBadRequest, nil, fmt.Errorf("failed to parse multipart body: %v", err)
+			return nil, "", fmt.Errorf("failed to parse multipart body: %v", err)
 		}
 		data, readErr := io.ReadAll(part)
 		if readErr != nil {
-			return nil, http.StatusBadRequest, nil, fmt.Errorf("failed to read multipart part: %v", readErr)
+			return nil, "", fmt.Errorf("failed to read multipart part: %v", readErr)
 		}
 		fieldName := part.FormName()
 		if fieldName == "model" {
 			// 改写 model 字段为路由后的目标模型名
 			if err := mw.WriteField("model", modelID); err != nil {
-				return nil, http.StatusInternalServerError, nil, err
+				return nil, "", err
 			}
 			modelReplaced = true
 			continue
@@ -3580,10 +4188,10 @@ func callImagesEditsUpstream(ctx context.Context, reqBody []byte, contentType st
 			}
 			wp, werr := mw.CreatePart(h)
 			if werr != nil {
-				return nil, http.StatusInternalServerError, nil, werr
+				return nil, "", werr
 			}
 			if _, werr := wp.Write(data); werr != nil {
-				return nil, http.StatusInternalServerError, nil, werr
+				return nil, "", werr
 			}
 		} else {
 			// 非文件字段：若头部还有除 Content-Disposition 外的自定义头，尽量保留；标准字段直接 WriteField
@@ -3598,35 +4206,29 @@ func callImagesEditsUpstream(ctx context.Context, reqBody []byte, contentType st
 				if len(nh) > 0 {
 					wp, werr := mw.CreatePart(nh)
 					if werr != nil {
-						return nil, http.StatusInternalServerError, nil, werr
+						return nil, "", werr
 					}
 					if _, werr := wp.Write(data); werr != nil {
-						return nil, http.StatusInternalServerError, nil, werr
+						return nil, "", werr
 					}
 					continue
 				}
 			}
 			if err := mw.WriteField(fieldName, string(data)); err != nil {
-				return nil, http.StatusInternalServerError, nil, err
+				return nil, "", err
 			}
 		}
 	}
 	if !modelReplaced {
 		// 客户端没传 model 字段：直接补上（与 generations 的"必填 model"语义一致）
 		if err := mw.WriteField("model", modelID); err != nil {
-			return nil, http.StatusInternalServerError, nil, err
+			return nil, "", err
 		}
 	}
 	if err := mw.Close(); err != nil {
-		return nil, http.StatusInternalServerError, nil, err
+		return nil, "", err
 	}
-
-	rebuilt := buf.Bytes()
-	newCT := "multipart/form-data; boundary=" + mw.Boundary()
-	return callPreparedUpstreamEF(ctx, rebuilt, upstreamName, modelID, "images-edit", upstream, proxyAddr, clientHeaders, getUpstreamImagesEditsEndpoint,
-		&bodyFixture{contentType: newCT, buildBody: func() ([]byte, error) {
-			return rebuilt, nil
-		}}, true)
+	return buf.Bytes(), "multipart/form-data; boundary=" + mw.Boundary(), nil
 }
 
 // escapeMultipartQuotes 转义 multipart 字段/文件名中的引号与反斜杠，
@@ -3637,27 +4239,76 @@ func escapeMultipartQuotes(s string) string {
 }
 
 func callUpstream(ctx context.Context, reqBody []byte, upstreamName, modelID, clientAPI string, upstream *UpstreamConfig, proxyAddr string, clientHeaders http.Header, rawResponse ...bool) ([]byte, int, http.Header, error) {
+	return callUpstreamR(ctx, reqBody, upstreamName, modelID, clientAPI, upstream, proxyAddr, clientHeaders, nil, rawResponse...)
+}
+
+// callUpstreamR 与 callUpstream 相同，额外支持重试前按最新配置刷新目标。
+func callUpstreamR(ctx context.Context, reqBody []byte, upstreamName, modelID, clientAPI string, upstream *UpstreamConfig, proxyAddr string, clientHeaders http.Header, refresh retryRefresher, rawResponse ...bool) ([]byte, int, http.Header, error) {
 	tryBody, err := prepareOpenAIUpstreamBody(reqBody, modelID, upstream)
 	if err != nil {
 		return nil, 500, nil, err
 	}
-	return callPreparedUpstream(ctx, tryBody, upstreamName, modelID, clientAPI, upstream, proxyAddr, clientHeaders, rawResponse...)
+	return callPreparedUpstreamEFR(ctx, tryBody, upstreamName, modelID, clientAPI, upstream, proxyAddr, clientHeaders, getUpstreamEndpoint, nil, refresh, rawResponse...)
 }
 
 func callPreparedUpstreamStream(ctx context.Context, preparedBody []byte, upstreamName, modelID, clientAPI string, upstream *UpstreamConfig, proxyAddr string, clientHeaders http.Header, endpointFn ...func(*UpstreamConfig) string) (io.ReadCloser, int, http.Header, error) {
-	if upstream == nil || upstream.BaseURL == "" {
-		return nil, 500, nil, fmt.Errorf("upstream not configured")
-	}
-
 	epFn := getUpstreamEndpoint
 	if len(endpointFn) > 0 && endpointFn[0] != nil {
 		epFn = endpointFn[0]
 	}
+	return callPreparedUpstreamStreamR(ctx, preparedBody, upstreamName, modelID, clientAPI, upstream, proxyAddr, clientHeaders, epFn, nil)
+}
+
+// callPreparedUpstreamStreamR 与 callPreparedUpstreamStream 相同，额外支持重试前按最新配置刷新目标。
+func callPreparedUpstreamStreamR(ctx context.Context, preparedBody []byte, upstreamName, modelID, clientAPI string, upstream *UpstreamConfig, proxyAddr string, clientHeaders http.Header, epFn func(*UpstreamConfig) string, refresh retryRefresher) (io.ReadCloser, int, http.Header, error) {
+	if upstream == nil || upstream.BaseURL == "" {
+		return nil, 500, nil, fmt.Errorf("upstream not configured")
+	}
+	if allUpstreamAPIKeysDisabled(upstreamName, upstream) {
+		log.Printf("[upstream unauthorized] api=%s upstream=%s model=%s all keys already rejected with 401", clientAPI, effectiveUpstreamName(upstreamName), modelID)
+		return io.NopCloser(bytes.NewReader(upstreamKeysErrorBody(http.StatusUnauthorized, "all upstream api keys were rejected with 401; check the configured api_key values"))), http.StatusUnauthorized, nil, fmt.Errorf("upstream error: all api keys rejected (401)")
+	}
+	if epFn == nil {
+		epFn = getUpstreamEndpoint
+	}
 
 	apiKey, apiKeyIndex, apiKeys := selectUpstreamAPIKey(upstreamName, upstream)
+	// 本轮请求内已返回过 402 的 Key，用于避免对同一把 Key 反复重试。
+	triedPaymentKeys := map[string]struct{}{}
+	// 空流 / 首字超时的剩余重试次数（只在还没向客户端写任何内容时消耗）。
+	emptyStreamRetriesLeft := streamEmptyRetryLimit
 	retryDelay := 1 * time.Second
 	proxyLabel := modelProxyLabel(proxyAddr)
 	ip := clientIPFromContext(ctx)
+	firstAttempt := true
+	skipRefresh := false
+	var pendingWait time.Duration
+	applyRefresh := func() (upstreamChanged bool, targetChanged bool, rerr error) {
+		t, err := refresh()
+		if err != nil {
+			return false, false, err
+		}
+		upstreamChanged = retryTargetChanged(upstreamName, upstream, t)
+		targetChanged = upstreamChanged || t.ModelID != modelID || t.ProxyAddr != proxyAddr
+		upstreamName, upstream, modelID, proxyAddr = t.UpstreamName, t.Upstream, t.ModelID, t.ProxyAddr
+		if len(t.Body) > 0 {
+			preparedBody = t.Body
+		}
+		proxyLabel = modelProxyLabel(proxyAddr)
+		if upstreamChanged {
+			triedPaymentKeys = map[string]struct{}{}
+			apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
+		}
+		if targetChanged {
+			log.Printf("[upstream retry refreshed] api=%s ip=%s upstream=%s model=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
+		}
+		return upstreamChanged, targetChanged, nil
+	}
+	abortOnRefreshErr := func(rerr error) (io.ReadCloser, int, http.Header, error) {
+		log.Printf("[upstream retry abort] api=%s ip=%s upstream=%s model=%s reason=%v", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, rerr)
+		abortBody, abortStatus := retryAbortResponse(clientAPI, rerr)
+		return io.NopCloser(bytes.NewReader(abortBody)), abortStatus, nil, rerr
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -3665,8 +4316,26 @@ func callPreparedUpstreamStream(ctx context.Context, preparedBody []byte, upstre
 			return nil, 0, nil, ctx.Err()
 		default:
 		}
+		if refresh != nil && !firstAttempt && !skipRefresh {
+			if _, _, rerr := applyRefresh(); rerr != nil {
+				return abortOnRefreshErr(rerr)
+			}
+		}
+		skipRefresh = false
+		firstAttempt = false
+		if pendingWait > 0 {
+			if err := waitForRetry(ctx, pendingWait); err != nil {
+				return nil, 0, nil, err
+			}
+			pendingWait = 0
+		}
 		up, err := buildUpstreamRequest(epFn(upstream), apiKey, preparedBody, upstream, clientHeaders)
 		if err != nil {
+			if refresh != nil {
+				pendingWait = retryDelay
+				retryDelay = 1 * time.Second
+				continue
+			}
 			if err := waitForRetry(ctx, retryDelay); err != nil {
 				return nil, 0, nil, err
 			}
@@ -3691,6 +4360,11 @@ func callPreparedUpstreamStream(ctx context.Context, preparedBody []byte, upstre
 		up = up.WithContext(ctx)
 		resp, err := c.Do(up)
 		if err != nil {
+			if refresh != nil {
+				pendingWait = retryDelay
+				retryDelay = 1 * time.Second
+				continue
+			}
 			if err := waitForRetry(ctx, retryDelay); err != nil {
 				return nil, 0, nil, err
 			}
@@ -3716,17 +4390,99 @@ func callPreparedUpstreamStream(ctx context.Context, preparedBody []byte, upstre
 				proxyLabel: proxyLabel,
 				ip:         ip,
 			}
-			return wrappedBody, resp.StatusCode, resp.Header, nil
+			// 先读到第一个有效 data 行再交给下游：识别空流 / 非 SSE 错误体 / 首字超时。
+			streamBody, probe := prefetchStreamStart(wrappedBody)
+			if probe.hasData {
+				return streamBody, resp.StatusCode, resp.Header, nil
+			}
+			streamBody.Close()
+			if len(probe.errBody) > 0 {
+				log.Printf("[upstream non-sse body] api=%s ip=%s upstream=%s model=%s key=%s status=%d body=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), resp.StatusCode, truncatePreview(string(probe.errBody), 300))
+				return io.NopCloser(bytes.NewReader(probe.errBody)), http.StatusBadGateway, resp.Header.Clone(), fmt.Errorf("upstream returned non-SSE body")
+			}
+			reason := "closed without any data"
+			if probe.timedOut {
+				reason = fmt.Sprintf("no first byte within %s", firstByteTimeout)
+			}
+			log.Printf("[upstream empty stream] api=%s ip=%s upstream=%s model=%s key=%s reason=%s retries_left=%d", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), reason, emptyStreamRetriesLeft)
+			if emptyStreamRetriesLeft > 0 {
+				emptyStreamRetriesLeft--
+				continue
+			}
+			return nil, http.StatusGatewayTimeout, resp.Header.Clone(), fmt.Errorf("upstream stream produced no data (%s)", reason)
 		}
 		errBody, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		if resp.StatusCode == http.StatusUnauthorized {
+			// 401 表示这把 Key 已失效：从轮询中剔除并立刻换下一把重试，
+			// 不把 401 暴露给下游；只有所有 Key 都被拒时才向下游返回 401。
+			markUpstreamAPIKeyDisabled(upstreamName, apiKey)
+			remaining := validUpstreamAPIKeys(upstreamName, upstream)
+			log.Printf("[upstream key disabled] api=%s ip=%s upstream=%s model=%s key=%s status=401 remaining=%d", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, maskAPIKey(apiKey), len(remaining))
+			if len(remaining) > 0 {
+				advanceStickyUpstreamKey(upstreamName, upstream, apiKey)
+				apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
+				continue
+			}
+			if refresh != nil {
+				upstreamChanged, _, rerr := applyRefresh()
+				if rerr != nil {
+					return abortOnRefreshErr(rerr)
+				}
+				if upstreamChanged {
+					skipRefresh = true
+					continue
+				}
+			}
+			log.Printf("[upstream unauthorized] api=%s ip=%s upstream=%s model=%s all keys rejected with 401, returning 401 downstream", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
+			errBody = upstreamKeysErrorBody(resp.StatusCode, "all upstream api keys were rejected with 401; check the configured api_key values")
+			return io.NopCloser(bytes.NewReader(errBody)), resp.StatusCode, resp.Header.Clone(), fmt.Errorf("upstream error: all api keys rejected (401)")
+		}
+		if resp.StatusCode == http.StatusPaymentRequired {
+			// 402（余额 / 额度不足）按 429 的方式处理：不永久剔除 Key，
+			// 只在本轮请求内换一把还没试过的 Key 立即重试。
+			// 与 429 的区别是不做无限等待——所有 Key 都 402 时直接返回下游，
+			// 否则客户端会一直挂到超时（余额不足不会在几十秒内自行恢复）。
+			triedPaymentKeys[apiKey] = struct{}{}
+			if nextKey, nextIdx, nextKeys, ok := nextUntriedUpstreamAPIKey(upstreamName, upstream, triedPaymentKeys); ok {
+				log.Printf("[upstream payment required] api=%s ip=%s upstream=%s model=%s key=%s status=402, trying next key", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, maskAPIKey(apiKey))
+				apiKey, apiKeyIndex, apiKeys = nextKey, nextIdx, nextKeys
+				setStickyUpstreamKey(upstreamName, nextKey)
+				continue
+			}
+			if refresh != nil {
+				upstreamChanged, _, rerr := applyRefresh()
+				if rerr != nil {
+					return abortOnRefreshErr(rerr)
+				}
+				if upstreamChanged {
+					skipRefresh = true
+					continue
+				}
+			}
+			log.Printf("[upstream payment required] api=%s ip=%s upstream=%s model=%s all keys returned 402, returning 402 downstream", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
+			errBody = upstreamKeysErrorBody(resp.StatusCode, "all upstream api keys have insufficient balance or quota (402)")
+			return io.NopCloser(bytes.NewReader(errBody)), resp.StatusCode, resp.Header.Clone(), fmt.Errorf("upstream error: insufficient balance or quota (402)")
+		}
 		if shouldRetryUpstreamStatus(resp.StatusCode) {
 			log.Printf("[upstream retry] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s status=%d retry_after=%q body=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel, resp.StatusCode, resp.Header.Get("Retry-After"), string(errBody))
 			manyKeys := len(apiKeys) > 1
 			if manyKeys {
 				// 多 key：429/5xx 时立即切到下一把 key 轮询，不退避、不等待
 				apiKey, apiKeyIndex = rotateUpstreamAPIKey(apiKeys, apiKeyIndex)
-			} else {
+				setStickyUpstreamKey(upstreamName, apiKey)
+			}
+			if refresh != nil {
+				if manyKeys {
+					retryDelay = 1 * time.Second
+				} else {
+					// 单 key：按指数退避；先进入下一轮刷新配置，再等待
+					pendingWait = retryDelay
+					retryDelay = nextRetryDelay(retryDelay)
+				}
+				continue
+			}
+			if !manyKeys {
 				// 单 key：按指数退避，下一轮用更长的退避等待
 				if err := waitForRetry(ctx, retryDelay); err != nil {
 					return nil, 0, nil, err
@@ -3741,7 +4497,7 @@ func callPreparedUpstreamStream(ctx context.Context, preparedBody []byte, upstre
 			upstreamName, upstream = newUpstreamName, newUpstream
 			if manyKeys {
 				// 多 key：沿用 rotate 选定的 key，不重新按游标选（保留 429 切 key 的意图）
-				apiKeys = getUpstreamAPIKeys(upstream)
+				apiKeys = validUpstreamAPIKeys(upstreamName, upstream)
 			} else {
 				// 单 key：按指数退避，下一轮用更长的退避等待
 				apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
@@ -3759,11 +4515,16 @@ func callPreparedUpstreamStream(ctx context.Context, preparedBody []byte, upstre
 }
 
 func callUpstreamStream(ctx context.Context, reqBody []byte, upstreamName, modelID, clientAPI string, upstream *UpstreamConfig, proxyAddr string, clientHeaders http.Header) (io.ReadCloser, int, http.Header, error) {
+	return callUpstreamStreamR(ctx, reqBody, upstreamName, modelID, clientAPI, upstream, proxyAddr, clientHeaders, nil)
+}
+
+// callUpstreamStreamR 与 callUpstreamStream 相同，额外支持重试前按最新配置刷新目标。
+func callUpstreamStreamR(ctx context.Context, reqBody []byte, upstreamName, modelID, clientAPI string, upstream *UpstreamConfig, proxyAddr string, clientHeaders http.Header, refresh retryRefresher) (io.ReadCloser, int, http.Header, error) {
 	tryBody, err := prepareOpenAIUpstreamBody(reqBody, modelID, upstream)
 	if err != nil {
 		return nil, 500, nil, err
 	}
-	return callPreparedUpstreamStream(ctx, tryBody, upstreamName, modelID, clientAPI, upstream, proxyAddr, clientHeaders)
+	return callPreparedUpstreamStreamR(ctx, tryBody, upstreamName, modelID, clientAPI, upstream, proxyAddr, clientHeaders, getUpstreamEndpoint, refresh)
 }
 
 func stripBillingHeaderText(s string) string {
@@ -4230,9 +4991,10 @@ func normalizeUpstreamStatus(status int) int {
 
 const (
 	// maxJSONRequestBodyBytes 是 chat / messages / responses 等 JSON 接口的请求体上限。
-	maxJSONRequestBodyBytes int64 = 10 * 1024 * 1024
+	// Codex 长上下文会话（大量工具输出、内嵌图片）实测可达 30MB+，10MB 会把正常请求挡成 413。
+	maxJSONRequestBodyBytes int64 = 100 * 1024 * 1024
 	// maxMultipartRequestBodyBytes 图片编辑含 base64 文件，单独放宽。
-	maxMultipartRequestBodyBytes int64 = 30 * 1024 * 1024
+	maxMultipartRequestBodyBytes int64 = 100 * 1024 * 1024
 )
 
 // requestBodyTooLargeError 表示请求体超过上限。
@@ -4475,6 +5237,7 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid JSON", http.StatusBadRequest)
 		return
 	}
+	clientModel := req.Model
 	resolvedModel, modelAliasInfo, upstreamName, upstream := resolveModel(req.Model)
 	if !isKnownAlias(req.Model) {
 		http.Error(w, `{"error":{"message":"model not found; only configured aliases are accepted","type":"invalid_request_error"}}`, http.StatusBadRequest)
@@ -4498,8 +5261,26 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 	req.Messages = ensureReasoningContent(req.Messages)
 	upstreamBody := buildUpstreamBody(&req)
 
+	// 重试前按最新配置重新解析别名：切模型 / 上游后下一次重试立即生效，删除别名则直接报错。
+	refresh := func() (retryTarget, error) {
+		target, alias, upName, up, ok := resolveAliasForRetry(clientModel)
+		if !ok {
+			return retryTarget{}, errRetryAliasGone
+		}
+		if up == nil || up.BaseURL == "" {
+			return retryTarget{}, errRetryUpstreamGone
+		}
+		body, err := prepareOpenAIUpstreamBody(upstreamBody, target, up)
+		if err != nil {
+			return retryTarget{}, err
+		}
+		modelAliasInfo, upstreamName, upstream = alias, upName, up
+		req.Model = target
+		return retryTarget{UpstreamName: upName, Upstream: up, ModelID: target, ProxyAddr: alias.Socks5Proxy, Body: body}, nil
+	}
+
 	if req.Stream {
-		upResp, status, upHeader, err := callUpstreamStream(r.Context(), upstreamBody, upstreamName, req.Model, "chat", upstream, modelAliasInfo.Socks5Proxy, r.Header)
+		upResp, status, upHeader, err := callUpstreamStreamR(r.Context(), upstreamBody, upstreamName, req.Model, "chat", upstream, modelAliasInfo.Socks5Proxy, r.Header, refresh)
 		if err != nil || status < 200 || status >= 300 {
 			w.Header().Set("Content-Type", "application/json")
 			status = applyUpstreamErrorHeaders(w, upHeader, status)
@@ -4584,7 +5365,7 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	respBody, status, upHeader, err := callUpstream(r.Context(), upstreamBody, upstreamName, req.Model, "chat", upstream, modelAliasInfo.Socks5Proxy, r.Header)
+	respBody, status, upHeader, err := callUpstreamR(r.Context(), upstreamBody, upstreamName, req.Model, "chat", upstream, modelAliasInfo.Socks5Proxy, r.Header, refresh)
 	if err != nil || status < 200 || status >= 300 {
 		w.Header().Set("Content-Type", "application/json")
 		status = applyUpstreamErrorHeaders(w, upHeader, status)
@@ -4653,6 +5434,7 @@ func imagesGenerationsHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":{"message":"model not found; only configured aliases are accepted","type":"invalid_request_error"}}`, http.StatusBadRequest)
 		return
 	}
+	clientModel := req.Model
 	resolvedModel, modelAliasInfo, upstreamName, upstream := resolveModel(req.Model)
 	req.Model = resolvedModel
 	if req.Model == "" {
@@ -4668,8 +5450,31 @@ func imagesGenerationsHandler(w http.ResponseWriter, r *http.Request) {
 		}})
 		return
 	}
+	refresh := func() (retryTarget, error) {
+		target, alias, upName, up, ok := resolveAliasForRetry(clientModel)
+		if !ok {
+			return retryTarget{}, errRetryAliasGone
+		}
+		if up == nil || up.BaseURL == "" {
+			return retryTarget{}, errRetryUpstreamGone
+		}
+		if up.APIType != UpstreamOpenAI {
+			return retryTarget{}, fmt.Errorf("upstream %q (api_type=%s) does not support image generation", upName, up.APIType)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(body, &m); err != nil {
+			return retryTarget{}, err
+		}
+		m["model"] = target
+		b, err := json.Marshal(m)
+		if err != nil {
+			return retryTarget{}, err
+		}
+		req.Model, modelAliasInfo, upstreamName, upstream = target, alias, upName, up
+		return retryTarget{UpstreamName: upName, Upstream: up, ModelID: target, ProxyAddr: alias.Socks5Proxy, Body: b}, nil
+	}
 
-	respBody, status, upHeader, err := callImagesUpstream(r.Context(), body, upstreamName, req.Model, upstream, modelAliasInfo.Socks5Proxy, r.Header)
+	respBody, status, upHeader, err := callImagesUpstreamR(r.Context(), body, upstreamName, req.Model, upstream, modelAliasInfo.Socks5Proxy, r.Header, refresh)
 	if err != nil || status < 200 || status >= 300 {
 		w.Header().Set("Content-Type", "application/json")
 		status = applyUpstreamErrorHeaders(w, upHeader, status)
@@ -4752,6 +5557,7 @@ func imagesEditsHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":{"message":"model not found; only configured aliases are accepted","type":"invalid_request_error"}}`, http.StatusBadRequest)
 		return
 	}
+	clientModel := reqModel
 	resolvedModel, modelAliasInfo, upstreamName, upstream := resolveModel(reqModel)
 	if resolvedModel == "" {
 		http.Error(w, `{"error":"model is required"}`, http.StatusBadRequest)
@@ -4766,8 +5572,26 @@ func imagesEditsHandler(w http.ResponseWriter, r *http.Request) {
 		}})
 		return
 	}
+	refresh := func() (retryTarget, error) {
+		target, alias, upName, up, ok := resolveAliasForRetry(clientModel)
+		if !ok {
+			return retryTarget{}, errRetryAliasGone
+		}
+		if up == nil || up.BaseURL == "" {
+			return retryTarget{}, errRetryUpstreamGone
+		}
+		if up.APIType != UpstreamOpenAI {
+			return retryTarget{}, fmt.Errorf("upstream %q (api_type=%s) does not support image editing", upName, up.APIType)
+		}
+		rebuilt, newCT, err := rebuildImagesEditsBody(body, contentType, target)
+		if err != nil {
+			return retryTarget{}, err
+		}
+		resolvedModel, modelAliasInfo, upstreamName, upstream = target, alias, upName, up
+		return retryTarget{UpstreamName: upName, Upstream: up, ModelID: target, ProxyAddr: alias.Socks5Proxy, Body: rebuilt, ContentType: newCT}, nil
+	}
 
-	respBody, status, upHeader, err := callImagesEditsUpstream(r.Context(), body, contentType, upstreamName, resolvedModel, upstream, modelAliasInfo.Socks5Proxy, r.Header)
+	respBody, status, upHeader, err := callImagesEditsUpstream(r.Context(), body, contentType, upstreamName, resolvedModel, upstream, modelAliasInfo.Socks5Proxy, r.Header, refresh)
 	if err != nil || status < 200 || status >= 300 {
 		w.Header().Set("Content-Type", "application/json")
 		status = applyUpstreamErrorHeaders(w, upHeader, status)
@@ -5274,6 +6098,7 @@ func anthropicMessagesHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"type":"error","error":{"type":"invalid_request_error","message":"Invalid JSON"}}`, http.StatusBadRequest)
 		return
 	}
+	clientModel := anthropicReq.Model
 	resolvedModel, modelAliasInfo, upstreamName, upstream := resolveModel(anthropicReq.Model)
 	if !isKnownAlias(anthropicReq.Model) {
 		w.Header().Set("Content-Type", "application/json")
@@ -5283,37 +6108,109 @@ func anthropicMessagesHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	anthropicReq.Model = resolvedModel
 
-	// 上游是 Anthropic 类型时，下游入口与上游同为 Anthropic 协议，直接透传
-	if upstream != nil && upstream.APIType == UpstreamAnthropic {
-		rawBody, err := prepareAnthropicPassthroughBody(body, anthropicReq.Model, !upstream.DisableAnthropicAutoCache)
-		if err != nil {
-			log.Printf("[request invalid] path=/v1/messages mode=passthrough ip=%s model=%q err=%v", ip, anthropicReq.Model, err)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": "invalid_request_error", "message": err.Error()}})
-			return
-		}
-		if anthropicReq.Stream {
-			upResp, status, upHeader, err := callPreparedUpstreamStream(r.Context(), rawBody, upstreamName, anthropicReq.Model, "messages", upstream, modelAliasInfo.Socks5Proxy, r.Header)
-			if err != nil || status < 200 || status >= 300 {
-				errResp := map[string]any{
-					"type":  "error",
-					"error": map[string]string{"type": "api_error", "message": "upstream error"},
-				}
-				w.Header().Set("Content-Type", "application/json")
-				status = applyUpstreamErrorHeaders(w, upHeader, status)
-				w.WriteHeader(status)
-				if upResp != nil {
-					errBody, _ := io.ReadAll(upResp)
-					if len(errBody) > 0 {
-						w.Write(errBody)
-						return
-					}
-				}
-				json.NewEncoder(w).Encode(errResp)
+	// 按需把 Anthropic 请求转换为 Chat 中间格式（仅当上游不是 Anthropic 时使用）。
+	var chatBodyOnce sync.Once
+	var chatBodyRaw []byte
+	var chatBodyErr error
+	ensureChatBody := func() ([]byte, error) {
+		chatBodyOnce.Do(func() {
+			messages := anthropicToOpenAIMessages(anthropicReq.Messages, anthropicReq.System)
+			messages = fixToolCallGaps(messages)
+			var err error
+			messages, err = normalizeMessagesToolCallArguments(messages)
+			if err != nil {
+				chatBodyErr = err
 				return
 			}
-			defer upResp.Close()
+			chatReq := OpenAIRequest{
+				Model:    anthropicReq.Model,
+				Messages: messages,
+				Stream:   anthropicReq.Stream,
+				Thinking: anthropicReq.Thinking,
+			}
+			if anthropicReq.MaxTokens > 0 {
+				chatReq.MaxTokens = anthropicReq.MaxTokens
+			}
+			if anthropicReq.Temperature != nil {
+				chatReq.Temperature = anthropicReq.Temperature
+			}
+			if anthropicReq.TopP != nil {
+				chatReq.TopP = anthropicReq.TopP
+			}
+			if len(anthropicReq.Tools) > 0 {
+				chatReq.Tools = anthropicToOpenAITools(anthropicReq.Tools)
+			}
+			if anthropicReq.ToolChoice != nil {
+				chatReq.ToolChoice = convertAnthropicToolChoice(anthropicReq.ToolChoice)
+			} else if len(chatReq.Tools) > 0 {
+				chatReq.ToolChoice = "auto"
+			}
+			ensureReasoningEffort(&chatReq, modelAliasInfo)
+			chatReq.Messages = ensureReasoningContent(chatReq.Messages)
+			chatBodyRaw = buildUpstreamBody(&chatReq)
+		})
+		return chatBodyRaw, chatBodyErr
+	}
+	buildBodyFor := func(target string, alias ModelAlias, up *UpstreamConfig) ([]byte, error) {
+		if up != nil && up.APIType == UpstreamAnthropic {
+			return prepareAnthropicPassthroughBody(body, target, !up.DisableAnthropicAutoCache)
+		}
+		rawChat, err := ensureChatBody()
+		if err != nil {
+			return nil, err
+		}
+		return prepareOpenAIUpstreamBody(rawChat, target, up)
+	}
+
+	rawBody, err := buildBodyFor(resolvedModel, modelAliasInfo, upstream)
+	if err != nil {
+		log.Printf("[request invalid] path=/v1/messages ip=%s model=%q err=%v", ip, anthropicReq.Model, err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": "invalid_request_error", "message": err.Error()}})
+		return
+	}
+
+	// 重试前按最新配置重新解析别名：切模型 / 上游后下一次重试立即生效，删除别名则直接报错。
+	refresh := func() (retryTarget, error) {
+		target, alias, upName, up, ok := resolveAliasForRetry(clientModel)
+		if !ok {
+			return retryTarget{}, errRetryAliasGone
+		}
+		if up == nil || up.BaseURL == "" {
+			return retryTarget{}, errRetryUpstreamGone
+		}
+		b, err := buildBodyFor(target, alias, up)
+		if err != nil {
+			return retryTarget{}, err
+		}
+		anthropicReq.Model, modelAliasInfo, upstreamName, upstream = target, alias, upName, up
+		return retryTarget{UpstreamName: upName, Upstream: up, ModelID: target, ProxyAddr: alias.Socks5Proxy, Body: b}, nil
+	}
+
+	if anthropicReq.Stream {
+		upResp, status, upHeader, err := callPreparedUpstreamStreamR(r.Context(), rawBody, upstreamName, anthropicReq.Model, "messages", upstream, modelAliasInfo.Socks5Proxy, r.Header, nil, refresh)
+		if err != nil || status < 200 || status >= 300 {
+			errResp := map[string]any{
+				"type":  "error",
+				"error": map[string]string{"type": "api_error", "message": "upstream error"},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			status = applyUpstreamErrorHeaders(w, upHeader, status)
+			w.WriteHeader(status)
+			if upResp != nil {
+				errBody, _ := io.ReadAll(upResp)
+				if len(errBody) > 0 {
+					w.Write(errBody)
+					return
+				}
+			}
+			json.NewEncoder(w).Encode(errResp)
+			return
+		}
+		defer upResp.Close()
+		// 按最终生效的上游类型（重试期间可能已切换）选择响应流转换方式
+		if upstream != nil && upstream.APIType == UpstreamAnthropic {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("Connection", "keep-alive")
@@ -5323,20 +6220,40 @@ func anthropicMessagesHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-
-		respBody, status, upHeader, err := callPreparedUpstream(r.Context(), rawBody, upstreamName, anthropicReq.Model, "messages", upstream, modelAliasInfo.Socks5Proxy, r.Header, true)
-		if err != nil || status < 200 || status >= 300 {
-			w.Header().Set("Content-Type", "application/json")
-			status = applyUpstreamErrorHeaders(w, upHeader, status)
-			w.WriteHeader(status)
-			if len(respBody) > 0 {
-				w.Write(respBody)
-			} else {
-				json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": "api_error", "message": "upstream error"}})
-			}
+		if upstream != nil && upstream.APIType == UpstreamResponses {
+			pr2, pw2 := io.Pipe()
+			go func() {
+				defer pw2.Close()
+				chatW2 := &pipeResponseWriter{w: pw2}
+				// The outer anthropicStreamHandler records the converted usage.
+				// Avoid double-counting gateway stats for Responses -> Anthropic.
+				responsesStreamToChatHandler(chatW2, upResp, anthropicReq.Model, false)
+			}()
+			// 传 pr2 本体（不是 NopCloser）：anthropicStreamHandler 退出时关闭读端，
+			// 让阻塞在 pw2.Write 的 goroutine 立刻收到 ErrClosedPipe 退出
+			anthropicStreamHandler(w, pr2, anthropicReq.Model)
 			return
 		}
-		// Record token usage
+		// OpenAI 上游：Chat SSE 流直接转为 Anthropic SSE 流
+		anthropicStreamHandler(w, upResp, anthropicReq.Model)
+		return
+	}
+
+	respBody, status, upHeader, err := callPreparedUpstreamEFR(r.Context(), rawBody, upstreamName, anthropicReq.Model, "messages", upstream, modelAliasInfo.Socks5Proxy, r.Header, getUpstreamEndpoint, nil, refresh, true)
+	if err != nil || status < 200 || status >= 300 {
+		w.Header().Set("Content-Type", "application/json")
+		status = applyUpstreamErrorHeaders(w, upHeader, status)
+		w.WriteHeader(status)
+		if len(respBody) > 0 {
+			w.Write(respBody)
+		} else {
+			json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": "api_error", "message": "upstream error"}})
+		}
+		return
+	}
+
+	// Anthropic 上游：响应本身就是 Anthropic 格式，原样返回
+	if upstream != nil && upstream.APIType == UpstreamAnthropic {
 		var usageResp map[string]any
 		if json.Unmarshal(respBody, &usageResp) == nil {
 			if u, ok := usageResp["usage"].(map[string]any); ok {
@@ -5352,97 +6269,11 @@ func anthropicMessagesHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 上游非 Anthropic 类型，走 Chat 中间格式转换
-
-	messages := anthropicToOpenAIMessages(anthropicReq.Messages, anthropicReq.System)
-	messages = fixToolCallGaps(messages)
-	var toolArgsErr error
-	messages, toolArgsErr = normalizeMessagesToolCallArguments(messages)
-	if toolArgsErr != nil {
-		log.Printf("[request invalid] path=/v1/messages ip=%s model=%q err=%v", ip, anthropicReq.Model, toolArgsErr)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": "invalid_request_error", "message": toolArgsErr.Error()}})
-		return
+	chatRespBody := respBody
+	if upstream != nil && upstream.APIType == UpstreamResponses {
+		chatRespBody = convertResponsesToChat(respBody, anthropicReq.Model)
 	}
-
-	chatReq := OpenAIRequest{
-		Model:    anthropicReq.Model,
-		Messages: messages,
-		Stream:   anthropicReq.Stream,
-		Thinking: anthropicReq.Thinking,
-	}
-	if anthropicReq.MaxTokens > 0 {
-		chatReq.MaxTokens = anthropicReq.MaxTokens
-	}
-	if anthropicReq.Temperature != nil {
-		chatReq.Temperature = anthropicReq.Temperature
-	}
-	if anthropicReq.TopP != nil {
-		chatReq.TopP = anthropicReq.TopP
-	}
-	if len(anthropicReq.Tools) > 0 {
-		chatReq.Tools = anthropicToOpenAITools(anthropicReq.Tools)
-	}
-	if anthropicReq.ToolChoice != nil {
-		chatReq.ToolChoice = convertAnthropicToolChoice(anthropicReq.ToolChoice)
-	} else if len(chatReq.Tools) > 0 {
-		chatReq.ToolChoice = "auto"
-	}
-
-	ensureReasoningEffort(&chatReq, modelAliasInfo)
-	chatReq.Messages = ensureReasoningContent(chatReq.Messages)
-	upstreamBody := buildUpstreamBody(&chatReq)
-
-	if anthropicReq.Stream {
-		upResp, status, upHeader, err := callUpstreamStream(r.Context(), upstreamBody, upstreamName, chatReq.Model, "messages", upstream, modelAliasInfo.Socks5Proxy, r.Header)
-		if err != nil || status < 200 || status >= 300 {
-			errResp := map[string]any{
-				"type":  "error",
-				"error": map[string]string{"type": "api_error", "message": "upstream error"},
-			}
-			w.Header().Set("Content-Type", "application/json")
-			status = applyUpstreamErrorHeaders(w, upHeader, status)
-			w.WriteHeader(status)
-			json.NewEncoder(w).Encode(errResp)
-			return
-		}
-		defer upResp.Close()
-		// 注：Anthropic 上游已在上方同协议直通处理，此处不会到达。
-		// Responses 上游：先转为 Chat SSE 流，再转为 Anthropic SSE 流
-		if upstream != nil && upstream.APIType == UpstreamResponses {
-			pr2, pw2 := io.Pipe()
-			go func() {
-				defer pw2.Close()
-				chatW2 := &pipeResponseWriter{w: pw2}
-				// The outer anthropicStreamHandler records the converted usage.
-				// Avoid double-counting gateway stats for Responses -> Anthropic.
-				responsesStreamToChatHandler(chatW2, upResp, anthropicReq.Model, false)
-			}()
-			// 传 pr2 本体（不是 NopCloser）：anthropicStreamHandler 退出时关闭读端，
-			// 让阻塞在 pw2.Write 的 goroutine 立刻收到 ErrClosedPipe 退出
-			anthropicStreamHandler(w, pr2, anthropicReq.Model)
-		} else {
-			// OpenAI 上游：Chat SSE 流直接转为 Anthropic SSE 流
-			anthropicStreamHandler(w, upResp, anthropicReq.Model)
-		}
-		return
-	}
-
-	respBody, status, upHeader, err := callUpstream(r.Context(), upstreamBody, upstreamName, chatReq.Model, "messages", upstream, modelAliasInfo.Socks5Proxy, r.Header)
-	if err != nil || status < 200 || status >= 300 {
-		w.Header().Set("Content-Type", "application/json")
-		status = applyUpstreamErrorHeaders(w, upHeader, status)
-		w.WriteHeader(status)
-		if len(respBody) > 0 {
-			w.Write(respBody)
-		} else {
-			json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": "api_error", "message": "upstream error"}})
-		}
-		return
-	}
-
-	anthropicRespBody, convertedOK := openAIToAnthropicResponse(respBody, anthropicReq.Model)
+	anthropicRespBody, convertedOK := openAIToAnthropicResponse(chatRespBody, anthropicReq.Model)
 	if !convertedOK {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadGateway)
@@ -5452,7 +6283,7 @@ func anthropicMessagesHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Record token usage
 	var usageResp2 map[string]any
-	if json.Unmarshal(respBody, &usageResp2) == nil {
+	if json.Unmarshal(chatRespBody, &usageResp2) == nil {
 		if u, ok := usageResp2["usage"].(map[string]any); ok {
 			recordUsageFromMap(anthropicReq.Model, u)
 		}
@@ -6982,6 +7813,7 @@ func responsesHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	clientModel := respReq.Model
 	resolvedModel, modelAliasInfo, upstreamName, upstream := resolveModel(respReq.Model)
 	if !isKnownAlias(respReq.Model) {
 		http.Error(w, `{"error":{"message":"model not found; only configured aliases are accepted","type":"invalid_request_error"}}`, http.StatusBadRequest)
@@ -6993,127 +7825,116 @@ func responsesHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if upstream != nil && upstream.APIType == UpstreamResponses {
-		rawBody, err := prepareResponsesPassthroughBody(body, respReq.Model, modelAliasInfo)
-		if err != nil {
-			log.Printf("[request invalid] path=/v1/responses mode=passthrough ip=%s model=%q err=%v", ip, respReq.Model, err)
-			http.Error(w, "Invalid JSON", http.StatusBadRequest)
-			return
-		}
-		if respReq.Stream {
-			upResp, status, upHeader, err := callPreparedUpstreamStream(r.Context(), rawBody, upstreamName, respReq.Model, "responses", upstream, modelAliasInfo.Socks5Proxy, r.Header)
-			if err != nil || status < 200 || status >= 300 {
-				w.Header().Set("Content-Type", "application/json")
-				status = applyUpstreamErrorHeaders(w, upHeader, status)
-				w.WriteHeader(status)
-				if upResp != nil {
-					errBody, _ := io.ReadAll(upResp)
-					if len(errBody) > 0 {
-						w.Write(errBody)
-						return
-					}
+	// 按需把 Responses 请求转换为 Chat 中间格式（仅当上游不是 Responses 时使用）。
+	var chatOnce sync.Once
+	var chatReq OpenAIRequest
+	var toolNameMappings map[string]ResponseToolNameMapping
+	var chatBodyRaw []byte
+	var chatErr error
+	ensureChat := func() error {
+		chatOnce.Do(func() {
+			messages := respReq.Messages
+			if len(messages) == 0 {
+				messages = responsesInputToMessages(respReq.Input, respReq.Instructions)
+			} else if respReq.Instructions != "" {
+				messages = append([]Message{{Role: "system", Content: respReq.Instructions}}, messages...)
+			}
+			chatReq = OpenAIRequest{
+				Model:    respReq.Model,
+				Messages: messages,
+				Stream:   respReq.Stream,
+			}
+			toolNameMappings = map[string]ResponseToolNameMapping{}
+			if respReq.Temperature != 0 {
+				chatReq.Temperature = &respReq.Temperature
+			}
+			if respReq.MaxTokens != 0 {
+				chatReq.MaxTokens = respReq.MaxTokens
+			}
+			if respReq.TopP != 0 {
+				chatReq.TopP = &respReq.TopP
+			}
+			// Codex Responses Lite（gpt-5.6-* / gpt-6.2-* 等）没有顶层 tools，工具目录在
+			// input 的 additional_tools 里（增量发送，需按历史顺序重放恢复）。
+			// 顶层 tools 与 additional_tools 并存时两者合并，顶层在前。
+			allTools := respReq.Tools
+			if recovered, found := recoverResponsesInputTools(respReq.Input); found {
+				allTools = append(append([]ResponsesTool{}, respReq.Tools...), recovered...)
+			}
+			if len(allTools) > 0 {
+				chatReq.Tools, toolNameMappings = convertResponsesToolsWithMappings(allTools)
+			}
+			if respReq.ToolChoice != nil {
+				chatReq.ToolChoice = convertResponsesToolChoice(respReq.ToolChoice)
+			}
+			if respReq.ParallelToolCalls != nil {
+				chatReq.ExtraBody = map[string]any{"parallel_tool_calls": *respReq.ParallelToolCalls}
+			}
+			if respReq.PromptCacheKey != "" {
+				if chatReq.ExtraBody == nil {
+					chatReq.ExtraBody = map[string]any{}
 				}
-				json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": "upstream error"}})
+				chatReq.ExtraBody["prompt_cache_key"] = respReq.PromptCacheKey
+			}
+			// reasoning.effort describes the current request and is independent from
+			if respReq.Reasoning.Effort != "" {
+				if respReq.Reasoning.Effort != "none" {
+					chatReq.ReasoningEffort = respReq.Reasoning.Effort
+				}
+			}
+			chatReq.Messages = fixToolCallGaps(chatReq.Messages)
+			chatReq.Messages, chatErr = normalizeMessagesToolCallArguments(chatReq.Messages)
+			if chatErr != nil {
 				return
 			}
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.Header().Set("Connection", "keep-alive")
-			w.WriteHeader(http.StatusOK)
-			if err := proxyResponsesPassthroughStream(w, upResp, respReq.Model); err != nil && debugMode {
-				log.Printf("[responses raw stream proxy error] %v", err)
-			}
+			ensureReasoningEffort(&chatReq, modelAliasInfo)
+			chatReq.Messages = ensureReasoningContent(chatReq.Messages)
+			chatBodyRaw = buildUpstreamBody(&chatReq)
+		})
+		return chatErr
+	}
+	buildBodyFor := func(target string, alias ModelAlias, up *UpstreamConfig) ([]byte, error) {
+		if up != nil && up.APIType == UpstreamResponses {
+			return prepareResponsesPassthroughBody(body, target, alias)
+		}
+		if err := ensureChat(); err != nil {
+			return nil, err
+		}
+		return prepareOpenAIUpstreamBody(chatBodyRaw, target, up)
+	}
+	if upstream == nil || upstream.APIType != UpstreamResponses {
+		if err := ensureChat(); err != nil {
+			log.Printf("[request invalid] path=/v1/responses ip=%s model=%q err=%v", ip, respReq.Model, err)
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-
-		respBody, status, upHeader, err := callPreparedUpstream(r.Context(), rawBody, upstreamName, respReq.Model, "responses", upstream, modelAliasInfo.Socks5Proxy, r.Header, true)
-		if err != nil || status < 200 || status >= 300 {
-			w.Header().Set("Content-Type", "application/json")
-			status = applyUpstreamErrorHeaders(w, upHeader, status)
-			w.WriteHeader(status)
-			if len(respBody) > 0 {
-				w.Write(respBody)
-			} else {
-				json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": "upstream error"}})
-			}
-			return
-		}
-		var usageResp map[string]any
-		if json.Unmarshal(respBody, &usageResp) == nil {
-			if u, ok := usageResp["usage"].(map[string]any); ok {
-				recordUsageFromMap(respReq.Model, u)
-			}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		if debugMode {
-			log.Printf("[responses raw response]\n%s", string(respBody))
-		}
-		w.Write(respBody)
-		return
 	}
-
-	messages := respReq.Messages
-	if len(messages) == 0 {
-		messages = responsesInputToMessages(respReq.Input, respReq.Instructions)
-	} else if respReq.Instructions != "" {
-		messages = append([]Message{{Role: "system", Content: respReq.Instructions}}, messages...)
-	}
-
-	chatReq := OpenAIRequest{
-		Model:    respReq.Model,
-		Messages: messages,
-		Stream:   respReq.Stream,
-	}
-	toolNameMappings := map[string]ResponseToolNameMapping{}
-	if respReq.Temperature != 0 {
-		chatReq.Temperature = &respReq.Temperature
-	}
-	if respReq.MaxTokens != 0 {
-		chatReq.MaxTokens = respReq.MaxTokens
-	}
-	if respReq.TopP != 0 {
-		chatReq.TopP = &respReq.TopP
-	}
-	// Codex Responses Lite（gpt-5.6-* / gpt-6.2-* 等）没有顶层 tools，工具目录在
-	// input 的 additional_tools 里（增量发送，需按历史顺序重放恢复）。
-	// 顶层 tools 与 additional_tools 并存时两者合并，顶层在前。
-	allTools := respReq.Tools
-	if recovered, found := recoverResponsesInputTools(respReq.Input); found {
-		allTools = append(append([]ResponsesTool{}, respReq.Tools...), recovered...)
-	}
-	if len(allTools) > 0 {
-		chatReq.Tools, toolNameMappings = convertResponsesToolsWithMappings(allTools)
-	}
-	if respReq.ToolChoice != nil {
-		chatReq.ToolChoice = convertResponsesToolChoice(respReq.ToolChoice)
-	}
-	if respReq.ParallelToolCalls != nil {
-		chatReq.ExtraBody = map[string]any{"parallel_tool_calls": *respReq.ParallelToolCalls}
-	}
-	// reasoning.effort describes the current request and is independent from
-	if respReq.Reasoning.Effort != "" {
-		if respReq.Reasoning.Effort != "none" {
-			chatReq.ReasoningEffort = respReq.Reasoning.Effort
-		}
-	}
-
-	chatReq.Messages = fixToolCallGaps(chatReq.Messages)
-	chatReq.Messages, err = normalizeMessagesToolCallArguments(chatReq.Messages)
+	rawBody, err := buildBodyFor(resolvedModel, modelAliasInfo, upstream)
 	if err != nil {
-		log.Printf("[request invalid] path=/v1/responses ip=%s model=%q err=%v", ip, chatReq.Model, err)
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		log.Printf("[request invalid] path=/v1/responses ip=%s model=%q err=%v", ip, respReq.Model, err)
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
 		return
 	}
-	ensureReasoningEffort(&chatReq, modelAliasInfo)
-	chatReq.Messages = ensureReasoningContent(chatReq.Messages)
-	upstreamBody := buildUpstreamBody(&chatReq)
 
-	// callUpstream/callUpstreamStream 内部会根据当前请求选中的 upstream.APIType 自动转换请求格式
-	// 不需要在这里手动转换，避免双重转换导致请求体丢失
-	// 流式响应需要特殊处理
+	// 重试前按最新配置重新解析别名：切模型 / 上游后下一次重试立即生效，删除别名则直接报错。
+	refresh := func() (retryTarget, error) {
+		target, alias, upName, up, ok := resolveAliasForRetry(clientModel)
+		if !ok {
+			return retryTarget{}, errRetryAliasGone
+		}
+		if up == nil || up.BaseURL == "" {
+			return retryTarget{}, errRetryUpstreamGone
+		}
+		b, err := buildBodyFor(target, alias, up)
+		if err != nil {
+			return retryTarget{}, err
+		}
+		respReq.Model, modelAliasInfo, upstreamName, upstream = target, alias, upName, up
+		return retryTarget{UpstreamName: upName, Upstream: up, ModelID: target, ProxyAddr: alias.Socks5Proxy, Body: b}, nil
+	}
+
 	if respReq.Stream {
-		upResp, status, upHeader, err := callUpstreamStream(r.Context(), upstreamBody, upstreamName, chatReq.Model, "responses", upstream, modelAliasInfo.Socks5Proxy, r.Header)
+		upResp, status, upHeader, err := callPreparedUpstreamStreamR(r.Context(), rawBody, upstreamName, respReq.Model, "responses", upstream, modelAliasInfo.Socks5Proxy, r.Header, nil, refresh)
 		if err != nil || status < 200 || status >= 300 {
 			w.Header().Set("Content-Type", "application/json")
 			status = applyUpstreamErrorHeaders(w, upHeader, status)
@@ -7130,7 +7951,21 @@ func responsesHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		defer upResp.Close()
 
-		// 注：Responses 上游已在上方同协议直通处理，此处不会到达。
+		// 按最终生效的上游类型（重试期间可能已切换）选择响应流转换方式
+		if upstream != nil && upstream.APIType == UpstreamResponses {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Connection", "keep-alive")
+			w.WriteHeader(http.StatusOK)
+			if err := proxyResponsesPassthroughStream(w, upResp, respReq.Model); err != nil && debugMode {
+				log.Printf("[responses raw stream proxy error] %v", err)
+			}
+			return
+		}
+		if err := ensureChat(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		resp := &http.Response{
 			StatusCode: status,
 			Body:       upResp,
@@ -7143,22 +7978,22 @@ func responsesHandler(w http.ResponseWriter, r *http.Request) {
 				defer pw.Close()
 				chatW := &pipeResponseWriter{w: pw}
 				// 外层 responsesStreamHandler 记账，这里不记，避免双计
-				anthropicStreamToChatHandler(chatW, upResp, chatReq.Model, false)
+				anthropicStreamToChatHandler(chatW, upResp, respReq.Model, false)
 			}()
 			chatResp := &http.Response{
 				StatusCode: status,
 				Body:       pr,
 				Header:     make(http.Header),
 			}
-			responsesStreamHandler(w, r, chatResp, chatReq.Model, chatReq.Tools, chatReq.ToolChoice, toolNameMappings)
+			responsesStreamHandler(w, r, chatResp, respReq.Model, chatReq.Tools, chatReq.ToolChoice, toolNameMappings)
 		} else {
 			// OpenAI 上游：Chat SSE 流直接转为 Responses SSE 流
-			responsesStreamHandler(w, r, resp, chatReq.Model, chatReq.Tools, chatReq.ToolChoice, toolNameMappings)
+			responsesStreamHandler(w, r, resp, respReq.Model, chatReq.Tools, chatReq.ToolChoice, toolNameMappings)
 		}
 		return
 	}
 
-	respBody, status, upHeader, err := callUpstream(r.Context(), upstreamBody, upstreamName, chatReq.Model, "responses", upstream, modelAliasInfo.Socks5Proxy, r.Header)
+	respBody, status, upHeader, err := callPreparedUpstreamEFR(r.Context(), rawBody, upstreamName, respReq.Model, "responses", upstream, modelAliasInfo.Socks5Proxy, r.Header, getUpstreamEndpoint, nil, refresh, true)
 	if err != nil || status < 200 || status >= 300 {
 		w.Header().Set("Content-Type", "application/json")
 		status = applyUpstreamErrorHeaders(w, upHeader, status)
@@ -7171,14 +8006,37 @@ func responsesHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 注：Responses 上游已在上方同协议直通处理，此处不会到达。
-	// callUpstream 返回的 respBody 已统一为 Chat 格式，再转为 Responses API 格式
-	responsesBody := convertChatToResponses(respBody, chatReq.Model, chatReq.Tools, chatReq.ToolChoice, toolNameMappings)
+	// Responses 上游：响应本身就是 Responses 格式，原样返回
+	if upstream != nil && upstream.APIType == UpstreamResponses {
+		var usageResp map[string]any
+		if json.Unmarshal(respBody, &usageResp) == nil {
+			if u, ok := usageResp["usage"].(map[string]any); ok {
+				recordUsageFromMap(respReq.Model, u)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if debugMode {
+			log.Printf("[responses raw response]\n%s", string(respBody))
+		}
+		w.Write(respBody)
+		return
+	}
+
+	if err := ensureChat(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	chatRespBody := respBody
+	if upstream != nil && upstream.APIType == UpstreamAnthropic {
+		chatRespBody = convertAnthropicToOpenAI(respBody, respReq.Model)
+	}
+	responsesBody := convertChatToResponses(chatRespBody, respReq.Model, chatReq.Tools, chatReq.ToolChoice, toolNameMappings)
 
 	var usageResp2 map[string]any
-	if json.Unmarshal(respBody, &usageResp2) == nil {
+	if json.Unmarshal(chatRespBody, &usageResp2) == nil {
 		if u, ok := usageResp2["usage"].(map[string]any); ok {
-			recordUsageFromMap(chatReq.Model, u)
+			recordUsageFromMap(respReq.Model, u)
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -8529,232 +9387,332 @@ const adminHTML = `<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>LLM Gateway 管理面板</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%E2%8C%A8%3C/text%3E%3C/svg%3E">
 <style>
 :root {
-  --bg: #f4f6fa;
+  --bg: #f5f7fb;
+  --bg-glow-a: rgba(91,124,250,.05);
+  --bg-glow-b: rgba(22,163,74,.04);
   --surface: #ffffff;
-  --surface-2: #f0f2f7;
-  --border: #e2e6ed;
-  --border-light: #d0d4df;
-  --text: #1a1d26;
-  --text-sec: #6a7180;
-  --text-ter: #9ca3b0;
-  --accent: #6c8aff;
-  --accent-dim: rgba(108,138,255,.08);
-  --accent-hover: #5a78f0;
-  --green: #22a85a;
-  --green-dim: rgba(34,168,90,.08);
-  --green-hover: #1d9850;
-  --orange: #d9600a;
-  --orange-dim: rgba(217,96,10,.08);
-  --orange-hover: #c45507;
+  --surface-2: #f2f4f9;
+  --surface-3: #e9edf5;
+  --border: #e3e8f1;
+  --border-light: #d3dae6;
+  --text: #161a23;
+  --text-sec: #5b6375;
+  --text-ter: #929aab;
+  --accent: #5b7cfa;
+  --accent-dim: rgba(91,124,250,.10);
+  --accent-hover: #4a6bef;
+  --green: #16a34a;
+  --green-dim: rgba(22,163,74,.10);
+  --green-hover: #128a3f;
+  --orange: #d97706;
+  --orange-dim: rgba(217,119,6,.10);
+  --orange-hover: #b96605;
   --red: #dc2626;
-  --red-dim: rgba(220,38,38,.08);
-  --radius: 12px;
-  --radius-sm: 8px;
-  --font: 'Noto Sans SC', system-ui, -apple-system, sans-serif;
-  --mono: 'JetBrains Mono', Consolas, monospace;
-  --glow-a: rgba(108,138,255,.03);
-  --glow-b: rgba(61,214,140,.02);
-  --stats-total-bg: #f0f2f7;
+  --red-dim: rgba(220,38,38,.10);
+  --radius: 16px;
+  --radius-sm: 10px;
+  --radius-xs: 8px;
+  --font: 'Noto Sans SC', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --mono: 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  --shadow-sm: 0 1px 2px rgba(16,24,40,.05);
+  --shadow: 0 1px 2px rgba(16,24,40,.04), 0 14px 36px -20px rgba(16,24,40,.28);
+  --header-bg: rgba(245,247,251,.86);
+  --stats-total-bg: #eef1f8;
 }
 [data-theme="dark"] {
-  --bg: #0c0e14;
-  --surface: #14161e;
-  --surface-2: #1a1d27;
-  --border: #252835;
-  --border-light: #2e3142;
-  --text: #e8eaf0;
-  --text-sec: #8b90a5;
-  --text-ter: #5c6080;
-  --accent: #6c8aff;
-  --accent-dim: rgba(108,138,255,.12);
-  --accent-hover: #5a78f0;
+  --bg: #0b0d13;
+  --bg-glow-a: rgba(91,124,250,.07);
+  --bg-glow-b: rgba(61,214,140,.04);
+  --surface: #13161e;
+  --surface-2: #191d27;
+  --surface-3: #202533;
+  --border: #232838;
+  --border-light: #2f3547;
+  --text: #e9ecf3;
+  --text-sec: #8b92a6;
+  --text-ter: #5d647a;
+  --accent: #7b95ff;
+  --accent-dim: rgba(123,149,255,.14);
+  --accent-hover: #6a86f5;
   --green: #3dd68c;
-  --green-dim: rgba(61,214,140,.12);
-  --green-hover: #30c47a;
+  --green-dim: rgba(61,214,140,.13);
+  --green-hover: #31c07c;
   --orange: #f0a050;
-  --orange-dim: rgba(240,160,80,.12);
-  --orange-hover: #e09040;
-  --red: #f06060;
-  --red-dim: rgba(240,96,96,.12);
-  --glow-a: rgba(108,138,255,.04);
-  --glow-b: rgba(61,214,140,.03);
+  --orange-dim: rgba(240,160,80,.13);
+  --orange-hover: #e08f3f;
+  --red: #f06868;
+  --red-dim: rgba(240,104,104,.13);
+  --shadow-sm: 0 1px 2px rgba(0,0,0,.35);
+  --shadow: 0 1px 2px rgba(0,0,0,.35), 0 18px 40px -22px rgba(0,0,0,.75);
+  --header-bg: rgba(11,13,19,.82);
   --stats-total-bg: var(--surface-2);
 }
 *{margin:0;padding:0;box-sizing:border-box}
-body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14px;line-height:1.6;min-height:100vh}
-body::before{content:'';position:fixed;top:-50%;left:-50%;width:200%;height:200%;background:radial-gradient(ellipse at 30% 20%,var(--glow-a) 0%,transparent 50%),radial-gradient(ellipse at 70% 80%,var(--glow-b) 0%,transparent 50%);pointer-events:none;z-index:0}
-.container{max-width:1020px;margin:0 auto;padding:32px 24px;position:relative;z-index:1}
-header{display:flex;align-items:flex-end;gap:16px;margin-bottom:28px;padding-bottom:20px;border-bottom:1px solid var(--border);justify-content:space-between}
-.logo{display:flex;align-items:center;gap:10px}
-.logo-mark{width:36px;height:36px;background:linear-gradient(135deg,var(--accent),#8b6cff);border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:20px;color:#fff;flex-shrink:0}
-.logo-text{font-size:22px;font-weight:700;letter-spacing:-.5px;background:linear-gradient(135deg,var(--text),var(--text-sec));-webkit-background-clip:text;-webkit-text-fill-color:transparent}
-.logo-sub{font-size:12.5px;color:var(--text-ter);margin-bottom:2px}
-.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:22px 24px;transition:border-color .2s}
-.card:hover{border-color:var(--border-light)}
-.card h2{font-size:13px;font-weight:600;margin-bottom:16px;letter-spacing:.2px;display:flex;align-items:center;gap:8px;color:var(--text-sec);text-transform:uppercase}
+html{scroll-behavior:smooth}
+body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14px;line-height:1.6;min-height:100vh;-webkit-font-smoothing:antialiased}
+body::before{content:'';position:fixed;inset:0;background:radial-gradient(900px 500px at 12% -10%,var(--bg-glow-a),transparent 60%),radial-gradient(800px 500px at 95% 105%,var(--bg-glow-b),transparent 60%);pointer-events:none;z-index:0}
+.container{max-width:1080px;margin:0 auto;padding:0 24px 110px;position:relative;z-index:1}
+
+/* ---------- 顶栏 ---------- */
+.site-header{position:sticky;top:0;z-index:60;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 0;margin-bottom:8px;background:var(--header-bg);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--border)}
+.logo{display:flex;align-items:center;gap:11px;min-width:0}
+.logo-mark{width:38px;height:38px;border-radius:11px;background:linear-gradient(135deg,var(--accent),#8b6cff);display:flex;align-items:center;justify-content:center;font-size:19px;color:#fff;flex-shrink:0;box-shadow:0 6px 18px -8px rgba(91,124,250,.8)}
+.logo-text{font-size:19px;font-weight:700;letter-spacing:-.02em;line-height:1.2}
+.logo-sub{font-size:11.5px;color:var(--text-ter);line-height:1.3;margin-top:1px}
+.header-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.icon-btn{height:34px;min-width:34px;padding:0 11px;border-radius:var(--radius-xs);border:1px solid var(--border);background:var(--surface);color:var(--text-sec);font-size:16px;line-height:1;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:border-color .15s,color .15s,background .15s}
+.icon-btn:hover{border-color:var(--border-light);color:var(--text);background:var(--surface-2)}
+
+/* ---------- 分区导航 ---------- */
+.section-nav{position:sticky;top:67px;z-index:50;display:flex;gap:6px;flex-wrap:wrap;padding:10px 0 12px;margin-bottom:4px;background:linear-gradient(var(--header-bg) 70%,transparent)}
+.section-nav a{font-size:12px;font-weight:500;color:var(--text-sec);text-decoration:none;padding:5px 11px;border-radius:999px;border:1px solid var(--border);background:var(--surface);transition:all .15s}
+.section-nav a:hover{color:var(--accent);border-color:var(--accent);background:var(--accent-dim)}
+
+/* ---------- 卡片与分区标题 ---------- */
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:20px 22px;box-shadow:var(--shadow-sm);scroll-margin-top:120px;transition:box-shadow .2s,border-color .2s}
+.card:hover{box-shadow:var(--shadow)}
+.card + .card,.card + section.card{margin-top:16px}
+.section-head{display:flex;align-items:flex-start;gap:12px;margin-bottom:16px;flex-wrap:wrap}
+.section-icon{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;font-size:16px;flex:none;background:var(--accent-dim);color:var(--accent)}
+.section-icon.green{background:var(--green-dim);color:var(--green)}
+.section-title{font-size:15px;font-weight:650;letter-spacing:-.01em;line-height:1.35}
+.section-sub{font-size:12px;color:var(--text-ter);margin-top:2px}
+.section-head .spacer{flex:1 1 24px;min-width:8px}
+.section-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-left:auto}
+.card h2{font-size:13px;font-weight:600;margin-bottom:14px;letter-spacing:.02em;display:flex;align-items:center;gap:8px;color:var(--text-sec)}
 .card h2 .dot{width:6px;height:6px;border-radius:50%;flex-shrink:0}
-.config-grid{display:grid;grid-template-columns:2fr 3fr;gap:16px;margin-top:16px}
-.config-grid .card{margin-bottom:0}
-.full-row{grid-column:1/-1}
-.form-group{margin-bottom:14px}
-.form-group:last-child{margin-bottom:0}
-.form-group label{display:block;font-size:11.5px;font-weight:500;color:var(--text-ter);margin-bottom:5px;letter-spacing:.4px;text-transform:uppercase}
-.form-group input[type="text"],.form-group input[type="url"],.form-group input[type="password"],.form-group textarea,.form-group select,.m-select{width:100%;padding:8px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);font-size:13px;font-family:var(--mono);background:var(--surface-2);color:var(--text);transition:border-color .15s,box-shadow .15s}
-.form-group input:focus,.form-group textarea:focus,.form-group select:focus,.m-select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-dim)}
-.form-group .hint{font-size:11px;color:var(--text-ter);margin-top:4px;line-height:1.4}
-.actions{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}
-.btn{padding:8px 16px;border-radius:var(--radius-sm);font-size:12.5px;font-weight:500;cursor:pointer;border:none;transition:all .15s;font-family:var(--font);white-space:nowrap}
-.btn-primary{background:var(--accent-dim);color:var(--accent)}
-.btn-primary:hover{background:var(--accent);color:#fff}
-.btn-default{background:var(--surface-2);color:var(--text-sec);border:1px solid var(--border)}
-.btn-default:hover{border-color:var(--border-light);color:var(--text)}
-.btn-success{background:var(--green-dim);color:var(--green)}
-.btn-success:hover{background:var(--green);color:#fff}
-.btn-warning{background:var(--orange-dim);color:var(--orange)}
-.btn-warning:hover{background:var(--orange);color:#fff}
-.btn-danger{background:var(--red-dim);color:var(--red)}
-.btn-danger:hover{background:var(--red);color:#fff}
-.btn-secondary{background:var(--surface);color:var(--text-ter);border:1px solid var(--border)}
-.btn-secondary:hover{background:var(--accent-dim);color:var(--accent);border-color:var(--accent)}
-.tbl{width:100%;border-collapse:collapse;font-size:12.5px}
-.tbl th{text-align:left;font-weight:500;color:var(--text-ter);padding:8px 10px;border-bottom:1px solid var(--border);font-size:11px;letter-spacing:.4px;text-transform:uppercase;white-space:nowrap}
-.tbl td{padding:7px 10px;border-bottom:1px solid var(--border)}
-.tbl tr:last-child td{border-bottom:none}
-.tbl input,.tbl textarea{width:100%;padding:6px 10px;border:1px solid var(--border);border-radius:6px;font-size:12.5px;font-family:var(--mono);background:var(--surface-2);color:var(--text);transition:border-color .15s,box-shadow .15s}
-.tbl textarea{min-height:72px;resize:vertical;line-height:1.4}
-.tbl input:focus,.tbl textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-dim)}
-.tbl .m-select{padding:6px 10px;font-size:12.5px}
-.tbl th:last-child{width:52px}
-.tbl td:last-child{white-space:nowrap;text-align:center}
-#statsTable th:last-child{width:auto}
-#statsTable td:last-child{text-align:left;white-space:nowrap}
-.tbl .btn{padding:4px 10px;font-size:11px;white-space:nowrap}
-#statsTable td:first-child{font-weight:500;color:var(--text)}
-#statsTable td:not(:first-child){font-family:var(--mono);color:var(--text-sec);text-align:left}
-#statsTable tbody tr:hover{background:var(--surface-2)}
-#statsTable thead+tbody tr:last-child td{font-weight:600;color:var(--text);background:var(--stats-total-bg);border-top:1px solid var(--border-light)}
-#dailyTable th:last-child{width:auto}
-#dailyTable td:last-child{text-align:left;white-space:nowrap}
-#dailyTable td:first-child{font-weight:500;color:var(--text)}
-#dailyTable td:not(:first-child){font-family:var(--mono);color:var(--text-sec);text-align:left}
-#dailyTable tbody tr:hover{background:var(--surface-2)}
-#dailyTable thead+tbody tr:last-child td{font-weight:600;color:var(--text);background:var(--stats-total-bg);border-top:1px solid var(--border-light)}
-.stats-header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px}
-.stats-header .btns{display:flex;gap:6px;align-items:center}
 .panel-header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:16px}
 .panel-header h2{margin-bottom:0}
 .panel-header .btns{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.upstream-list{display:flex;flex-direction:column;gap:10px}
-.upstream-item{border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-2);overflow:hidden;transition:border-color .15s}
+
+/* ---------- 表格 ---------- */
+.table-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface)}
+.tbl{width:100%;border-collapse:separate;border-spacing:0;font-size:12.5px;min-width:560px}
+.tbl thead th{position:sticky;top:0;background:var(--surface-2);text-align:left;font-weight:600;color:var(--text-ter);padding:9px 12px;border-bottom:1px solid var(--border);font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;white-space:nowrap}
+.tbl td{padding:8px 12px;border-bottom:1px solid var(--border);vertical-align:middle}
+.tbl tbody tr:last-child td{border-bottom:none}
+.tbl tbody tr:hover td{background:var(--surface-2)}
+.tbl input,.tbl textarea,.tbl select{width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:var(--radius-xs);font-size:12.5px;font-family:var(--mono);background:var(--surface);color:var(--text);transition:border-color .15s,box-shadow .15s}
+.tbl textarea{min-height:72px;resize:vertical;line-height:1.45}
+.tbl input:focus,.tbl textarea:focus,.tbl select:focus,.effort-row input:focus,.upstream-field input:focus,.upstream-field textarea:focus,.upstream-field select:focus,.form-group input:focus,.form-group textarea:focus,.form-group select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-dim)}
+.tbl th:last-child,.tbl td:last-child{width:64px;text-align:center;white-space:nowrap}
+.tbl .btn{padding:4px 10px;font-size:11px}
+.empty-hint{color:var(--text-ter);font-size:12.5px;padding:22px 16px;text-align:center;background:var(--surface)}
+.tbl .empty-hint{background:transparent;border:none}
+#statsTable th:last-child,#dailyTable th:last-child{width:auto;text-align:left}
+#statsTable td:last-child,#dailyTable td:last-child{width:auto;text-align:left;white-space:nowrap}
+#statsTable td:first-child,#dailyTable td:first-child{font-weight:600;color:var(--text)}
+#statsTable td:not(:first-child),#dailyTable td:not(:first-child){font-family:var(--mono);color:var(--text-sec);white-space:nowrap}
+#statsTable tbody tr:last-child td,#dailyTable tbody tr:last-child td{font-weight:600;color:var(--text);background:var(--stats-total-bg);border-top:1px solid var(--border-light)}
+
+/* ---------- 表单 ---------- */
+.form-group{margin-bottom:14px}
+.form-group:last-child{margin-bottom:0}
+.form-group label{display:block;font-size:11.5px;font-weight:500;color:var(--text-ter);margin-bottom:5px;letter-spacing:.03em}
+.form-group input,.form-group textarea,.form-group select{width:100%;padding:9px 12px;border:1px solid var(--border);border-radius:var(--radius-xs);font-size:13px;font-family:var(--mono);background:var(--surface-2);color:var(--text);transition:border-color .15s,box-shadow .15s}
+.form-group .hint{font-size:11px;color:var(--text-ter);margin-top:4px;line-height:1.45}
+
+/* ---------- 按钮 ---------- */
+.btn{height:34px;padding:0 15px;border-radius:var(--radius-xs);font-size:12.5px;font-weight:600;cursor:pointer;border:1px solid transparent;transition:background .15s,color .15s,border-color .15s,transform .05s;font-family:var(--font);white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.btn:active{transform:translateY(1px)}
+.btn:disabled{opacity:.55;cursor:not-allowed}
+.btn-lg{height:38px;padding:0 20px;font-size:13.5px}
+.btn-primary{background:var(--accent);color:#fff}
+.btn-primary:hover{background:var(--accent-hover)}
+.btn-default{background:var(--surface);color:var(--text-sec);border-color:var(--border)}
+.btn-default:hover{background:var(--surface-2);color:var(--text);border-color:var(--border-light)}
+.btn-success{background:var(--green-dim);color:var(--green);border-color:transparent}
+.btn-success:hover{background:var(--green);color:#fff}
+.btn-warning{background:var(--orange-dim);color:var(--orange);border-color:transparent}
+.btn-warning:hover{background:var(--orange);color:#fff}
+.btn-danger{background:var(--red-dim);color:var(--red);border-color:transparent}
+.btn-danger:hover{background:var(--red);color:#fff}
+.btn-secondary{background:var(--surface);color:var(--text-sec);border-color:var(--border)}
+.btn-secondary:hover{background:var(--accent-dim);color:var(--accent);border-color:var(--accent)}
+.actions{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}
+
+/* ---------- 上游卡片 ---------- */
+.upstream-list{display:flex;flex-direction:column;gap:12px}
+.upstream-item{border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);overflow:hidden;transition:border-color .15s,box-shadow .15s}
 .upstream-item:hover{border-color:var(--border-light)}
-.upstream-item summary{display:flex;align-items:center;gap:10px;padding:12px 14px;cursor:pointer;list-style:none;user-select:none}
+.upstream-item[open]{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-dim)}
+.upstream-item summary{display:flex;align-items:center;gap:10px;padding:13px 15px;cursor:pointer;list-style:none;user-select:none;background:var(--surface-2)}
+.upstream-item[open] summary{background:var(--surface)}
 .upstream-item summary::-webkit-details-marker{display:none}
-.upstream-item summary::before{content:'›';font-size:19px;line-height:1;color:var(--text-ter);transition:transform .15s;flex-shrink:0}
+.upstream-item summary::before{content:'›';font-size:19px;line-height:1;color:var(--text-ter);transition:transform .18s;flex-shrink:0}
 .upstream-item[open] summary::before{transform:rotate(90deg)}
 .upstream-item[open] summary{border-bottom:1px solid var(--border)}
-.upstream-summary-name{font-size:13px;font-weight:600;color:var(--text);min-width:110px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.upstream-type-badge{padding:2px 7px;border-radius:999px;font-size:10px;line-height:1.5;white-space:nowrap}
-.upstream-type-badge{background:var(--accent-dim);color:var(--accent)}
+.upstream-summary-name{font-size:13.5px;font-weight:650;color:var(--text);min-width:90px;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.upstream-type-badge{padding:2px 8px;border-radius:999px;font-size:10px;font-weight:600;line-height:1.6;white-space:nowrap;background:var(--accent-dim);color:var(--accent)}
 .upstream-summary-url{min-width:0;flex:1;color:var(--text-ter);font-family:var(--mono);font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.upstream-summary-meta{color:var(--text-ter);font-size:10.5px;white-space:nowrap}
-.upstream-body{padding:15px 14px 14px}
-.upstream-form-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.upstream-summary-meta{color:var(--text-sec);background:var(--surface-3);border-radius:999px;padding:2px 9px;font-size:10.5px;white-space:nowrap}
+.upstream-body{padding:16px 15px 15px}
+.upstream-form-grid{display:grid;grid-template-columns:1fr 1fr;gap:13px}
 .upstream-field{min-width:0}
 .upstream-field.full{grid-column:1/-1}
-.upstream-field label{display:block;font-size:10.5px;font-weight:500;color:var(--text-ter);margin-bottom:5px;letter-spacing:.35px;text-transform:uppercase}
-.upstream-field input,.upstream-field textarea,.upstream-field select{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:6px;font-size:12.5px;font-family:var(--mono);background:var(--surface);color:var(--text);transition:border-color .15s,box-shadow .15s}
+.upstream-field label{display:block;font-size:10.5px;font-weight:600;color:var(--text-ter);margin-bottom:5px;letter-spacing:.05em;text-transform:uppercase}
+.upstream-field input,.upstream-field textarea,.upstream-field select{width:100%;padding:8px 11px;border:1px solid var(--border);border-radius:var(--radius-xs);font-size:12.5px;font-family:var(--mono);background:var(--surface);color:var(--text);transition:border-color .15s,box-shadow .15s}
 .upstream-field textarea{min-height:92px;resize:vertical;line-height:1.45}
-.upstream-field input:focus,.upstream-field textarea:focus,.upstream-field select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-dim)}
-.upstream-field .field-hint{margin-top:4px;color:var(--text-ter);font-size:10.5px}
-.upstream-item-actions{display:flex;justify-content:flex-end;margin-top:14px;padding-top:12px;border-top:1px solid var(--border)}
+.upstream-field .field-hint{margin-top:4px;color:var(--text-ter);font-size:10.5px;line-height:1.45}
+.upstream-item-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px;padding-top:13px;border-top:1px solid var(--border)}
 .custom-models-row{display:flex;gap:8px}
 .custom-models-row input{flex:1;min-width:0}
-.custom-models-row .btn{flex:0 0 auto;align-self:flex-end;padding:8px 12px}
-.upstream-empty{padding:24px;text-align:center;color:var(--text-ter);font-size:12.5px;border:1px dashed var(--border);border-radius:var(--radius-sm);background:var(--surface-2)}
-#toast{position:fixed;top:20px;right:20px;padding:12px 20px;border-radius:var(--radius-sm);font-size:13px;font-weight:500;color:#fff;opacity:0;transition:opacity .25s,transform .25s;z-index:999;transform:translateY(-8px);pointer-events:none;backdrop-filter:blur(8px)}
-#toast.success{background:rgba(61,214,140,.85)}
-#toast.error{background:rgba(240,96,96,.85)}
-#toast.show{opacity:1;transform:translateY(0)}
-.empty-hint{color:var(--text-ter);font-size:13px;padding:28px;text-align:center}
-.advanced-settings{margin-top:18px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-2);overflow:hidden;transition:border-color .15s}
+.custom-models-row .btn{flex:0 0 auto;align-self:flex-end;height:36px}
+.upstream-empty{padding:26px;text-align:center;color:var(--text-ter);font-size:12.5px;border:1px dashed var(--border-light);border-radius:var(--radius-sm);background:var(--surface-2)}
+
+/* ---------- 高级设置 ---------- */
+.advanced-settings{margin-top:16px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-2);overflow:hidden;transition:border-color .15s}
 .advanced-settings:hover{border-color:var(--border-light)}
-.advanced-settings summary{display:flex;align-items:center;gap:9px;padding:11px 14px;cursor:pointer;list-style:none;color:var(--text-sec);font-size:12.5px;font-weight:600;user-select:none}
+.advanced-settings summary{display:flex;align-items:center;gap:9px;padding:12px 15px;cursor:pointer;list-style:none;color:var(--text-sec);font-size:12.5px;font-weight:600;user-select:none}
 .advanced-settings summary::-webkit-details-marker{display:none}
-.advanced-settings summary::before{content:'›';font-size:18px;line-height:1;color:var(--text-ter);transition:transform .15s}
+.advanced-settings summary::before{content:'›';font-size:18px;line-height:1;color:var(--text-ter);transition:transform .18s}
 .advanced-settings[open] summary::before{transform:rotate(90deg)}
 .advanced-settings[open] summary{border-bottom:1px solid var(--border)}
 .advanced-summary-count{margin-left:auto;color:var(--text-ter);font-size:11px;font-weight:400}
-.advanced-content{padding:14px}
-.advanced-hint{font-size:11px;color:var(--text-ter);margin-bottom:10px}
-.effort-label-row,.effort-row{display:grid;grid-template-columns:minmax(120px,1fr) 28px minmax(120px,1fr) auto;gap:8px;align-items:center}
-.effort-label-row{padding:0 1px 5px;color:var(--text-ter);font-size:10.5px;letter-spacing:.3px;text-transform:uppercase}
+.advanced-content{padding:14px 15px}
+.advanced-hint{font-size:11px;color:var(--text-ter);margin-bottom:11px;line-height:1.5}
+
+/* ---------- 推理力度 ---------- */
+.effort-label-row,.effort-row{display:grid;grid-template-columns:minmax(110px,1fr) 26px minmax(110px,1fr) auto;gap:8px;align-items:center}
+.effort-label-row{padding:0 1px 6px;color:var(--text-ter);font-size:10.5px;letter-spacing:.05em;text-transform:uppercase}
 .effort-row{margin-bottom:8px}
-.effort-row input{width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:6px;font-size:12.5px;font-family:var(--mono);background:var(--surface);color:var(--text);transition:border-color .15s,box-shadow .15s}
-.effort-row input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-dim)}
+.effort-row input{width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:var(--radius-xs);font-size:12.5px;font-family:var(--mono);background:var(--surface);color:var(--text);transition:border-color .15s,box-shadow .15s}
 .effort-arrow{text-align:center;color:var(--text-ter);font-family:var(--mono)}
-.effort-row .btn{padding:6px 10px;font-size:11px}
-.effort-empty{padding:16px 8px;color:var(--text-ter);font-size:12px;text-align:center;border:1px dashed var(--border);border-radius:6px}
+.effort-row .btn{padding:4px 10px;font-size:11px}
+.effort-empty{padding:16px 8px;color:var(--text-ter);font-size:12px;text-align:center;border:1px dashed var(--border-light);border-radius:var(--radius-xs)}
 .effort-actions{margin-top:10px}
-.think-row{display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--surface-2);border:1px solid var(--border);border-radius:var(--radius-sm);margin-bottom:12px;transition:border-color .15s}
+.think-row{display:flex;align-items:center;gap:10px;padding:9px 12px;background:var(--surface-2);border:1px solid var(--border);border-radius:var(--radius-xs);margin-bottom:12px;transition:border-color .15s}
 .think-row:hover{border-color:var(--border-light)}
 .think-row input[type="checkbox"]{width:16px;height:16px;accent-color:var(--accent);cursor:pointer}
 .think-row label{font-size:13px;font-weight:500;cursor:pointer;margin:0;color:var(--text)}
 .think-row .hint{font-size:11px;color:var(--text-ter);margin:0 0 0 auto;white-space:nowrap}
+
+/* ---------- 批量测试 ---------- */
 .batch-model-panel label{display:flex;align-items:center;gap:6px;margin:0;font-size:13px;font-weight:400;color:var(--text);letter-spacing:0;text-transform:none;cursor:pointer;min-width:0}
 .batch-model-panel label input[type="checkbox"]{flex:none;width:16px;height:16px;margin:0;accent-color:var(--accent);cursor:pointer}
 .batch-model-panel label span{min-width:0;overflow-wrap:break-word;font-family:var(--mono);font-size:12px;color:var(--text);text-transform:none}
 .batch-model-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:4px 16px}
-@media(max-width:700px){.config-grid{grid-template-columns:1fr}.container{padding:16px 12px}header{flex-direction:column;align-items:flex-start;gap:8px}.effort-label-row,.effort-row{grid-template-columns:minmax(90px,1fr) 22px minmax(90px,1fr) auto}.upstream-form-grid{grid-template-columns:1fr}.upstream-field.full{grid-column:auto}.upstream-summary-url{display:none}.upstream-summary-meta{margin-left:auto}}
-.theme-toggle{background:var(--surface-2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:6px 12px;cursor:pointer;font-size:18px;display:flex;align-items:center;justify-content:center;transition:all .15s;color:var(--text-sec);flex-shrink:0;line-height:1}
-.theme-toggle:hover{border-color:var(--border-light);color:var(--text)}
+
+/* ---------- 统计 ---------- */
+#statsContent{font-size:12.5px}
+#statsContent h3{font-size:12px!important;font-weight:600!important;color:var(--text-sec)!important;letter-spacing:.04em;text-transform:uppercase;margin:14px 0 8px!important}
+#statsContent hr{border:none;border-top:1px solid var(--border);margin:18px 0!important}
+#statsContent table{width:100%;border-collapse:separate;border-spacing:0;margin-bottom:4px}
+#statsContent table th{background:var(--surface-2)}
+#statsContent table{border:1px solid var(--border);border-radius:var(--radius-sm);overflow:hidden}
+#statsContent>div:first-child{border-radius:var(--radius-sm)}
+.stats-header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+.stats-header .btns{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.inline-status{font-size:11px;color:var(--text-ter);margin-left:4px}
+
+/* ---------- 底部操作栏 ---------- */
+.action-bar{position:sticky;bottom:14px;z-index:55;display:flex;align-items:center;gap:12px;margin-top:20px;padding:11px 14px;border:1px solid var(--border);border-radius:14px;background:var(--header-bg);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:var(--shadow)}
+.action-status{flex:1;min-width:0;font-size:12px;color:var(--text-ter);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.action-status.dirty{color:var(--orange);font-weight:600}
+.action-status.dirty::before{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--orange);margin-right:7px;vertical-align:1px}
+
+/* ---------- Toast ---------- */
+#toast{position:fixed;top:18px;right:18px;padding:12px 18px;border-radius:12px;font-size:13px;font-weight:600;color:#fff;opacity:0;transition:opacity .22s,transform .22s;z-index:999;transform:translateY(-10px);pointer-events:none;box-shadow:0 12px 30px -12px rgba(0,0,0,.5)}
+#toast.success{background:rgba(22,163,74,.94)}
+#toast.error{background:rgba(220,38,38,.94)}
+#toast.show{opacity:1;transform:translateY(0)}
+
+/* ---------- 响应式 ---------- */
+@media(max-width:820px){
+  .container{padding:0 14px 120px}
+  .logo-text{font-size:17px}
+  .section-nav{top:63px}
+  .upstream-form-grid{grid-template-columns:1fr}
+  .upstream-field.full{grid-column:auto}
+  .upstream-summary-url{display:none}
+  .upstream-summary-meta{margin-left:auto}
+  .action-bar{position:fixed;left:12px;right:12px;bottom:12px;margin-top:0}
+  .effort-label-row,.effort-row{grid-template-columns:minmax(80px,1fr) 20px minmax(80px,1fr) auto}
+}
+@media(max-width:520px){
+  .section-head{gap:10px}
+  .section-actions{width:100%;margin-left:0}
+  .section-actions .btn{flex:1}
+  .tbl{min-width:520px}
+}
+
 </style>
 </head>
 <body>
 <div class="container">
-<header>
+<header class="site-header">
 <div class="logo">
 <div class="logo-mark">⌨</div>
 <div>
 <div class="logo-text">LLM Gateway</div>
-<div class="logo-sub">通用 LLM 代理网关</div>
+<div class="logo-sub">多上游 · 多协议代理网关</div>
 </div>
 </div>
-<div style="display:flex;align-items:center;gap:8px">
-<button class="theme-toggle" onclick="toggleTheme()" title="切换主题">☀</button>
-<form method="post" action="/logout" style="margin:0"><button class="theme-toggle" type="submit" title="退出登录" style="font-size:14px">退出</button></form>
+<div class="header-actions">
+<button class="theme-toggle icon-btn" onclick="toggleTheme()" title="切换主题">☀</button>
+<form method="post" action="/logout" style="margin:0"><button class="icon-btn" type="submit" title="退出登录" style="font-size:12px;font-weight:600">退出</button></form>
 </div>
 </header>
 
-<div class="card">
-<div class="stats-header">
-<h2><span class="dot" style="background:var(--green)"></span>Token 统计</h2>
-<div class="btns">
-<button class="btn btn-success" onclick="reloadConfig()">刷新</button>
-<button class="btn btn-danger" onclick="resetStats()">清空统计</button>
-<span id="resetStatus" style="font-size:11px;color:var(--text-ter)"></span>
-</div>
-</div>
-<div id="statsContent" style="font-size:12.5px">
-<div class="empty-hint">加载中...</div>
-</div>
-</div>
+<nav class="section-nav" aria-label="分区导航">
+<a href="#sec-stats">统计</a>
+<a href="#sec-upstreams">上游配置</a>
+<a href="#sec-aliases">模型映射</a>
+<a href="#sec-proxies">代理出口</a>
+</nav>
 
-<div class="config-grid">
-<div class="card full-row">
-<h2><span class="dot" style="background:var(--green)"></span>多上游配置</h2>
+<section class="card" id="sec-stats">
+<div class="section-head">
+<div class="section-icon green">▦</div>
+<div>
+<div class="section-title">Token 统计</div>
+<div class="section-sub">今日明细与最近 29 天历史，每 5 秒自动刷新</div>
+</div>
+<div class="spacer"></div>
+<div class="section-actions">
+<button class="btn btn-default" onclick="reloadConfig()">刷新配置</button>
+<button class="btn btn-danger" onclick="resetStats()">清空统计</button>
+<span id="resetStatus" class="inline-status"></span>
+</div>
+</div>
+<div id="statsContent"><div class="empty-hint">加载中...</div></div>
+</section>
+
+<section class="card" id="sec-upstreams">
+<div class="section-head">
+<div class="section-icon green">⇄</div>
+<div>
+<div class="section-title">多上游配置</div>
+<div class="section-sub">按名称管理上游，支持多 Key、Key 使用模式与自定义模型</div>
+</div>
+<div class="spacer"></div>
+<div class="section-actions">
+<button class="btn btn-default" onclick="addUpstreamRow()">添加上游</button>
+<button class="btn btn-primary" onclick="saveConfig('上游配置')">保存上游</button>
+</div>
+</div>
 <div class="upstream-list" id="upstreamList"></div>
-<div class="actions">
-<button class="btn btn-primary" onclick="addUpstreamRow()">添加上游</button>
-<button class="btn btn-success" onclick="saveConfig('上游配置')">保存上游</button>
+</section>
+
+<section class="card" id="sec-aliases">
+<div class="section-head">
+<div class="section-icon">◇</div>
+<div>
+<div class="section-title">模型映射</div>
+<div class="section-sub">客户端请求名 → 上游 → 实际模型 → 代理出口</div>
+</div>
+<div class="spacer"></div>
+<div class="section-actions">
+<button class="btn btn-default" onclick="addAliasRow()">添加别名</button>
+<button class="btn btn-primary" onclick="saveConfig()">保存全部</button>
 </div>
 </div>
-<div class="card full-row">
-<h2><span class="dot" style="background:var(--accent)"></span>模型映射</h2>
-<div style="margin-bottom:12px">
+<div class="table-wrap">
 <table class="tbl" id="aliasTable">
-<thead><tr><th style="width:13%">别名（客户端请求名）</th><th>上游</th><th>模型</th><th>代理出口</th><th style="width:4%"></th></tr></thead>
+<thead><tr><th style="width:22%">别名（客户端请求名）</th><th>上游</th><th>模型</th><th>代理出口</th><th></th></tr></thead>
 <tbody></tbody>
 </table>
 </div>
@@ -8767,30 +9725,45 @@ header{display:flex;align-items:flex-end;gap:16px;margin-bottom:28px;padding-bot
 <div class="effort-actions"><button class="btn btn-primary" onclick="addEffortRow()">添加映射</button></div>
 </div>
 </details>
-<div class="actions">
-<button class="btn btn-primary" onclick="addAliasRow()">添加别名</button>
-<button class="btn btn-success" onclick="saveConfig()">保存全部</button>
-</div>
-</div>
+</section>
 
-<div class="card full-row">
-<h2><span class="dot" style="background:var(--accent)"></span>SOCKS5 代理配置</h2>
-<div style="margin-bottom:12px">
+<section class="card" id="sec-proxies">
+<div class="section-head">
+<div class="section-icon">⇢</div>
+<div>
+<div class="section-title">SOCKS5 代理出口</div>
+<div class="section-sub">同一地址可配置多个用户名以区分出口，供模型映射引用</div>
+</div>
+<div class="spacer"></div>
+<div class="section-actions">
+<button class="btn btn-default" onclick="addSocks5Row()">添加代理</button>
+<button class="btn btn-primary" onclick="saveConfig()">保存全部</button>
+</div>
+</div>
+<div class="table-wrap">
 <table class="tbl" id="socks5Table">
-<thead><tr><th style="width:25%">名称</th><th style="width:28%">地址</th><th style="width:17%">用户名</th><th style="width:17%">密码</th><th style="width:13%"></th></tr></thead>
+<thead><tr><th style="width:24%">名称</th><th style="width:30%">地址</th><th style="width:18%">用户名</th><th style="width:18%">密码</th><th></th></tr></thead>
 <tbody></tbody>
 </table>
 </div>
-<div class="actions">
-<button class="btn btn-primary" onclick="addSocks5Row()">添加代理</button>
-<button class="btn btn-success" onclick="saveConfig()">保存全部</button>
-</div>
-</div>
+</section>
+
+<div class="action-bar">
+<span class="action-status" id="dirtyHint">修改配置后点击保存才会生效</span>
+<button class="btn btn-primary btn-lg" onclick="saveConfig()">保存全部</button>
 </div>
 </div>
 <div id="toast"></div>
+
 <script>
 let aliasData={},effortData={},modelListByUpstream={},upstreamData={},socks5Data=[];
+// 未保存修改提示：配置区有输入时点亮底部状态，保存/加载后清除；离开页面前提醒。
+let configDirty=false;
+function markConfigDirty(){if(configDirty)return;configDirty=true;const el=document.getElementById('dirtyHint');if(el){el.textContent='有未保存的修改，点击右侧按钮保存';el.classList.add('dirty')}}
+function clearConfigDirty(){configDirty=false;const el=document.getElementById('dirtyHint');if(el){el.textContent='所有修改已保存';el.classList.remove('dirty')}}
+document.addEventListener('input',e=>{if(e.target.closest&&e.target.closest('#sec-upstreams,#sec-aliases,#sec-proxies'))markConfigDirty()});
+document.addEventListener('change',e=>{if(e.target.closest&&e.target.closest('#sec-upstreams,#sec-aliases,#sec-proxies'))markConfigDirty()});
+window.addEventListener('beforeunload',e=>{if(configDirty){e.preventDefault();e.returnValue=''}});
 function toggleTheme(){const d=document.documentElement;const cur=d.getAttribute('data-theme');const next=cur==='dark'?null:'dark';if(next)d.setAttribute('data-theme',next);else d.removeAttribute('data-theme');localStorage.setItem('theme',next||'light');document.querySelector('.theme-toggle').textContent=next==='dark'?'🌙':'☀'}
 (function(){const t=localStorage.getItem('theme');if(t==='dark'){document.documentElement.setAttribute('data-theme','dark');document.addEventListener('DOMContentLoaded',()=>{const b=document.querySelector('.theme-toggle');if(b)b.textContent='🌙'})}})();
 function reloadConfig(){const sy=window.scrollY;fetch('/api/reload',{method:'POST'}).then(r=>r.json()).then(d=>{showToast('会话已刷新，模型 '+d.models+' 个','success')}).catch(()=>{}).finally(()=>{loadConfig();loadStats();setTimeout(()=>window.scrollTo(0,sy),100)})}
@@ -8798,8 +9771,8 @@ function apiTypeSelectHtml(selected){const v=selected||'openai';return '<select 
 function upstreamTypeLabel(value){if(value==='anthropic')return 'Anthropic';if(value==='openai-responses')return 'Responses';return 'OpenAI'}
 function nonEmptyLineCount(value){return String(value||'').split(/\r?\n/).map(s=>s.trim()).filter(Boolean).length}
 function customModelCount(value){return String(value||'').split(',').map(s=>s.trim()).filter(Boolean).length}
-function responsesReasoningFormatHtml(value){const legacy=['reasoning_effort','legacy','legacy_reasoning_effort'].includes(value);return '<select data-field="responses_reasoning_format"><option value=""'+(!legacy?' selected':'')+'>标准 reasoning.effort</option><option value="legacy_reasoning_effort"'+(legacy?' selected':'')+'>兼容 reasoning_effort</option></select>'}
-function upstreamCardHtml(name,up,expanded){up=up||{};const apiType=up.api_type||'openai';const baseURL=up.base_url||'';const apiKey=up.api_key||'';const customModels=(up.custom_models||[]).join(',');const keyCount=nonEmptyLineCount(apiKey);const modelCount=(up.custom_models||[]).length;let h='<details class="upstream-item" data-original-name="'+esc(name||'')+'"'+(expanded?' open':'')+'>';h+='<summary><span class="upstream-summary-name">'+esc(name||'未命名上游')+'</span><span class="upstream-type-badge">'+upstreamTypeLabel(apiType)+'</span><span class="upstream-summary-url">'+esc(baseURL||'尚未配置 Base URL')+'</span><span class="upstream-summary-meta">'+keyCount+' Key · '+modelCount+' 模型</span></summary>';h+='<div class="upstream-body"><div class="upstream-form-grid">';h+='<div class="upstream-field"><label>名称</label><input value="'+esc(name||'')+'" data-field="name" placeholder="例如: main" oninput="updateUpstreamCardSummary(this)" onchange="syncUpstreamOptions()"></div>';h+='<div class="upstream-field"><label>接口类型</label>'+apiTypeSelectHtml(apiType)+'</div>';h+='<div class="upstream-field full"><label>Base URL</label><input value="'+esc(baseURL)+'" data-field="base_url" placeholder="https://example.com/v1" oninput="updateUpstreamCardSummary(this)" onchange="syncUpstreamOptions()"></div>';h+='<div class="upstream-field full"><label>API Key（每行一个）</label><textarea data-field="api_key" placeholder="每行填写一个 API Key" oninput="updateUpstreamCardSummary(this)">'+esc(apiKey)+'</textarea><div class="field-hint">支持填写多个 Key，请求时按顺序轮询。</div><div class="field-hint"><button type="button" class="btn btn-secondary" onclick="dedupeUpstreamKeys(this)">删除重复 Key</button> <span class="key-dedupe-result" role="status"></span></div></div>';h+='<div class="upstream-field full"><label>自定义模型</label><div class="custom-models-row"><input value="'+esc(customModels)+'" data-field="custom_models" placeholder="model-a, model-b" oninput="updateUpstreamCardSummary(this)" onchange="syncUpstreamOptions()"><button type="button" class="btn btn-secondary" onclick="fetchUpstreamModels(this)">获取模型列表</button></div><div class="field-hint">多个模型使用英文逗号分隔；点"获取模型列表"从上游 /models 实时拉取并填入；填入后启动/刷新不再自动拉取。</div>'+modelTestHtml(up.custom_models)+'</div>';h+='<div class="upstream-field full responses-format-field"'+(apiType==='openai-responses'?'':' style="display:none"')+'><label>Responses 推理参数格式</label>'+responsesReasoningFormatHtml(up.responses_reasoning_format||'')+'</div>';h+='<div class="upstream-field full auto-cache-field"'+(apiType==='anthropic'?'':' style="display:none"')+'><label style="display:flex;align-items:center;justify-content:flex-start;gap:8px;margin:0;cursor:pointer;font-size:13px;font-weight:400;color:var(--text);text-transform:none;letter-spacing:0"><input type="checkbox" data-field="disable_anthropic_auto_cache" style="flex:none;width:16px;height:16px;margin:0;accent-color:var(--accent);cursor:pointer"'+(up.disable_anthropic_auto_cache?' checked':'')+'><span>关闭 Anthropic 自动 Prompt Caching</span></label><div class="field-hint">默认启用：网关自动注入 cache_control 断点（tools 末尾 + system 末尾 + 对话末尾），大幅降低多轮对话输入费用与延迟。勾选后不注入，由客户端自行管理缓存断点。</div></div>';h+='</div><div class="upstream-item-actions"><button class="btn btn-danger" onclick="delUpstream(this)">删除此上游</button></div></div></details>';return h}
+function keyModeHtml(value){const failover=value==='failover';return '<select data-field="key_mode"><option value=""'+(!failover?' selected':'')+'>顺序循环（默认）</option><option value="failover"'+(failover?' selected':'')+'>故障后切换</option></select>'} function responsesReasoningFormatHtml(value){const legacy=['reasoning_effort','legacy','legacy_reasoning_effort'].includes(value);return '<select data-field="responses_reasoning_format"><option value=""'+(!legacy?' selected':'')+'>标准 reasoning.effort</option><option value="legacy_reasoning_effort"'+(legacy?' selected':'')+'>兼容 reasoning_effort</option></select>'}
+function upstreamCardHtml(name,up,expanded){up=up||{};const apiType=up.api_type||'openai';const baseURL=up.base_url||'';const apiKey=up.api_key||'';const customModels=(up.custom_models||[]).join(',');const keyCount=nonEmptyLineCount(apiKey);const modelCount=(up.custom_models||[]).length;let h='<details class="upstream-item" data-original-name="'+esc(name||'')+'"'+(expanded?' open':'')+'>';h+='<summary><span class="upstream-summary-name">'+esc(name||'未命名上游')+'</span><span class="upstream-type-badge">'+upstreamTypeLabel(apiType)+'</span><span class="upstream-summary-url">'+esc(baseURL||'尚未配置 Base URL')+'</span><span class="upstream-summary-meta">'+keyCount+' Key · '+modelCount+' 模型</span></summary>';h+='<div class="upstream-body"><div class="upstream-form-grid">';h+='<div class="upstream-field"><label>名称</label><input value="'+esc(name||'')+'" data-field="name" placeholder="例如: main" oninput="updateUpstreamCardSummary(this)" onchange="syncUpstreamOptions()"></div>';h+='<div class="upstream-field"><label>接口类型</label>'+apiTypeSelectHtml(apiType)+'</div>';h+='<div class="upstream-field full"><label>Base URL</label><input value="'+esc(baseURL)+'" data-field="base_url" placeholder="https://example.com/v1" oninput="updateUpstreamCardSummary(this)" onchange="syncUpstreamOptions()"></div>';h+='<div class="upstream-field full"><label>API Key（每行一个）</label><textarea data-field="api_key" placeholder="每行填写一个 API Key" oninput="updateUpstreamCardSummary(this)">'+esc(apiKey)+'</textarea><div class="field-hint">支持填写多个 Key，请求时按顺序轮询。</div><div class="field-hint"><button type="button" class="btn btn-secondary" onclick="dedupeUpstreamKeys(this)">删除重复 Key</button> <span class="key-dedupe-result" role="status"></span></div></div>';h+='<div class="upstream-field full"><label>Key 使用模式</label>'+keyModeHtml(up.key_mode||'')+'<div class="field-hint">顺序循环：每个请求依次使用下一把 Key；故障后切换：固定使用当前 Key，只有它失败（401/402/429/5xx）才切到下一把。</div></div>';h+='<div class="upstream-field full"><label>自定义模型</label><div class="custom-models-row"><input value="'+esc(customModels)+'" data-field="custom_models" placeholder="model-a, model-b" oninput="updateUpstreamCardSummary(this)" onchange="syncUpstreamOptions()"><button type="button" class="btn btn-secondary" onclick="fetchUpstreamModels(this)">获取模型列表</button></div><div class="field-hint">多个模型使用英文逗号分隔；点"获取模型列表"从上游 /models 实时拉取并填入；填入后启动/刷新不再自动拉取。</div>'+modelTestHtml(up.custom_models)+'</div>';h+='<div class="upstream-field full responses-format-field"'+(apiType==='openai-responses'?'':' style="display:none"')+'><label>Responses 推理参数格式</label>'+responsesReasoningFormatHtml(up.responses_reasoning_format||'')+'</div>';h+='<div class="upstream-field full auto-cache-field"'+(apiType==='anthropic'?'':' style="display:none"')+'><label style="display:flex;align-items:center;justify-content:flex-start;gap:8px;margin:0;cursor:pointer;font-size:13px;font-weight:400;color:var(--text);text-transform:none;letter-spacing:0"><input type="checkbox" data-field="disable_anthropic_auto_cache" style="flex:none;width:16px;height:16px;margin:0;accent-color:var(--accent);cursor:pointer"'+(up.disable_anthropic_auto_cache?' checked':'')+'><span>关闭 Anthropic 自动 Prompt Caching</span></label><div class="field-hint">默认启用：网关自动注入 cache_control 断点（tools 末尾 + system 末尾 + 对话末尾），大幅降低多轮对话输入费用与延迟。勾选后不注入，由客户端自行管理缓存断点。</div></div>';h+='</div><div class="upstream-item-actions"><button class="btn btn-danger" onclick="delUpstream(this)">删除此上游</button></div></div></details>';return h}
 function modelTestHtml(models){return '<div class="field-hint">使用当前未保存配置（含 SOCKS5 代理表）测试，每次请求最长 60 秒、限制 256 输出 Token（取决于上游支持），可能产生费用；不验证图片/工具能力。“测试模型”用第一个 Key 检查文本回复；“验证全部 Key”用所选模型为每个 Key 各发一次请求（同时 3 个），完成后可按错误类型勾选删除 Key（可撤销，需保存后生效）；两者都走下方所选出口。“测试全部出口”用第一个 Key 依次经直连和每个代理请求所选模型，比较可用性与速度。</div><div class="custom-models-row" style="margin-top:8px;flex-wrap:wrap"><select data-field="test_proxy" aria-label="测试出口" style="flex:1 1 240px;min-width:0" onfocus="refreshTestProxies(this)">'+testProxyOptionsHtml('')+'</select><button type="button" class="btn btn-secondary" onclick="testUpstreamExits(this)">测试全部出口</button></div><div class="proxy-test-result field-hint" style="max-height:320px;overflow:auto;overflow-wrap:anywhere"></div><div class="field-hint">OpenAI 输出限制参数：<select data-field="test_token_parameter" aria-label="OpenAI 输出限制参数"><option value="max_tokens">max_tokens（通用兼容）</option><option value="max_completion_tokens">max_completion_tokens（新版 OpenAI / 推理模型）</option></select>仅 OpenAI 类型生效；若上游提示参数不支持，可切换后重试。</div><div class="custom-models-row" style="margin-top:8px;flex-wrap:wrap"><select data-field="model_test" aria-label="选择待测模型" style="flex:1 1 240px;min-width:0" onfocus="refreshTestModels(this)">'+testModelOptionsHtml(models)+'</select><button type="button" class="btn btn-secondary" onclick="testUpstreamModel(this)">测试模型</button><button type="button" class="btn btn-secondary" onclick="checkUpstreamKeys(this)">验证全部 Key</button><button type="button" class="btn btn-secondary" onclick="batchTestModels(this)">批量测试模型</button></div><div class="model-test-result field-hint" role="status" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></div><div class="key-check-result field-hint" style="max-height:320px;overflow:auto;overflow-wrap:anywhere"></div><div class="batch-model-result field-hint" style="max-height:400px;overflow:auto;overflow-wrap:anywhere"></div>'}
 // Natural, case-insensitive order so "model-2" sorts before "model-10".
 const modelNameCollator=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
@@ -8833,26 +9806,28 @@ function buildModelListByUpstreamFromCustomModels(){const grouped={};Object.keys
 function normalizeAliasData(){const next={};Object.keys(aliasData||{}).forEach(k=>{const raw=aliasData[k];if(typeof raw==='object'&&raw){next[k]={target_model:raw.target_model||'',upstream:raw.upstream||'',socks5_proxy:raw.socks5_proxy||''}}else{next[k]={target_model:typeof raw==='string'?raw:'',upstream:'',socks5_proxy:''}}});aliasData=next}
 function normalizeUpstreamData(cfg){upstreamData=cfg.upstreams||{}}
 async function loadConfig(){const sy=window.scrollY;try{const r=await fetch('/api/config');const cfg=await r.json();aliasData=cfg.model_alias||{};normalizeAliasData();effortData=cfg.reasoning_effort_map||{};socks5Data=cfg.socks5_proxies||[];normalizeUpstreamData(cfg);modelListByUpstream=buildModelListByUpstreamFromCustomModels()
-renderUpstreamTable();renderAliasTable();renderEffortTable();renderSocks5Table();setTimeout(()=>window.scrollTo(0,sy),0)}catch(e){showToast('失败: '+e.message,'error')}}
+renderUpstreamTable();renderAliasTable();renderEffortTable();renderSocks5Table();clearConfigDirty();setTimeout(()=>window.scrollTo(0,sy),0)}catch(e){showToast('失败: '+e.message,'error')}}
 function renderUpstreamTable(){const list=document.getElementById('upstreamList');const names=Object.keys(upstreamData).sort();list.innerHTML=names.length?names.map(name=>upstreamCardHtml(name,upstreamData[name],false)).join(''):'<div class="upstream-empty">暂无上游配置，请先添加一个上游。</div>';}
 function addUpstreamRow(){collectUpstreams();const list=document.getElementById('upstreamList');const empty=list.querySelector('.upstream-empty');if(empty)empty.remove();list.insertAdjacentHTML('beforeend',upstreamCardHtml('',{api_type:'openai'},true));const cards=list.querySelectorAll('.upstream-item');const input=cards.length?cards[cards.length-1].querySelector('[data-field="name"]'):null;if(input)input.focus()}
 function delUpstream(btn){collectAliases();const card=btn.closest('.upstream-item');if(card)card.remove();collectUpstreams();modelListByUpstream=buildModelListByUpstreamFromCustomModels();const list=document.getElementById('upstreamList');if(!list.querySelector('.upstream-item'))list.innerHTML='<div class="upstream-empty">暂无上游配置，请先添加一个上游。</div>';renderAliasTable()}
-function collectUpstreams(){const r={};document.querySelectorAll('#upstreamList .upstream-item').forEach(card=>{const name=(card.querySelector('[data-field="name"]')||{}).value?.trim()||'';const baseURL=(card.querySelector('[data-field="base_url"]')||{}).value?.trim()||'';if(!name||!baseURL)return;const apiKey=(card.querySelector('[data-field="api_key"]')||{}).value?.trim()||'';const apiType=(card.querySelector('[data-field="api_type"]')||{}).value||'openai';const customRaw=(card.querySelector('[data-field="custom_models"]')||{}).value?.trim()||'';const reasoningFormat=(card.querySelector('[data-field="responses_reasoning_format"]')||{}).value||'';const up={base_url:baseURL,api_type:apiType};if(apiKey)up.api_key=apiKey;if(customRaw)up.custom_models=customRaw.split(',').map(s=>s.trim()).filter(Boolean);if(apiType==='openai-responses'&&reasoningFormat)up.responses_reasoning_format=reasoningFormat;const acCb=card.querySelector('[data-field="disable_anthropic_auto_cache"]');if(acCb&&acCb.checked)up.disable_anthropic_auto_cache=true;r[name]=up;card.dataset.originalName=name});upstreamData=r;return r}
+function collectUpstreams(){const r={};document.querySelectorAll('#upstreamList .upstream-item').forEach(card=>{const name=(card.querySelector('[data-field="name"]')||{}).value?.trim()||'';const baseURL=(card.querySelector('[data-field="base_url"]')||{}).value?.trim()||'';if(!name||!baseURL)return;const apiKey=(card.querySelector('[data-field="api_key"]')||{}).value?.trim()||'';const apiType=(card.querySelector('[data-field="api_type"]')||{}).value||'openai';const customRaw=(card.querySelector('[data-field="custom_models"]')||{}).value?.trim()||'';const reasoningFormat=(card.querySelector('[data-field="responses_reasoning_format"]')||{}).value||'';const up={base_url:baseURL,api_type:apiType};if(apiKey)up.api_key=apiKey;if(customRaw)up.custom_models=customRaw.split(',').map(s=>s.trim()).filter(Boolean);if(apiType==='openai-responses'&&reasoningFormat)up.responses_reasoning_format=reasoningFormat;const keyMode=(card.querySelector('[data-field="key_mode"]')||{}).value||'';if(keyMode==='failover')up.key_mode=keyMode;const acCb=card.querySelector('[data-field="disable_anthropic_auto_cache"]');if(acCb&&acCb.checked)up.disable_anthropic_auto_cache=true;r[name]=up;card.dataset.originalName=name});upstreamData=r;return r}
 function updateUpstreamCardSummary(el){const card=el.closest('.upstream-item');if(!card)return;const name=(card.querySelector('[data-field="name"]')||{}).value?.trim()||'';const baseURL=(card.querySelector('[data-field="base_url"]')||{}).value?.trim()||'';const apiType=(card.querySelector('[data-field="api_type"]')||{}).value||'openai';const apiKey=(card.querySelector('[data-field="api_key"]')||{}).value||'';const customRaw=(card.querySelector('[data-field="custom_models"]')||{}).value||'';card.querySelector('.upstream-summary-name').textContent=name||'未命名上游';card.querySelector('.upstream-summary-url').textContent=baseURL||'尚未配置 Base URL';card.querySelector('.upstream-type-badge').textContent=upstreamTypeLabel(apiType);card.querySelector('.upstream-summary-meta').textContent=nonEmptyLineCount(apiKey)+' Key · '+customModelCount(customRaw)+' 模型';const testSel=card.querySelector('[data-field="model_test"]');if(testSel&&el.dataset.field==='custom_models')refreshTestModels(testSel)}
 function onUpstreamTypeChange(sel){const card=sel.closest('.upstream-item');const field=card?card.querySelector('.responses-format-field'):null;if(field)field.style.display=sel.value==='openai-responses'?'':'none';const acf=card?card.querySelector('.auto-cache-field'):null;if(acf)acf.style.display=sel.value==='anthropic'?'':'none';updateUpstreamCardSummary(sel)}
-function syncUpstreamOptions(){collectAliases();collectUpstreams();modelListByUpstream=buildModelListByUpstreamFromCustomModels();renderAliasTable()}function fetchUpstreamModels(btn){const card=btn.closest('.upstream-item');if(!card)return;const name=(card.querySelector('[data-field="name"]')||{}).value?.trim()||'';const baseURL=(card.querySelector('[data-field="base_url"]')||{}).value?.trim()||'';if(!baseURL){alert('请先填写 Base URL');return}const apiKey=(card.querySelector('[data-field="api_key"]')||{}).value||'';const apiType=(card.querySelector('[data-field="api_type"]')||{}).value||'openai';const input=card.querySelector('[data-field="custom_models"]');const body={base_url:baseURL,api_type:apiType};if(apiKey)body.api_key=apiKey;const orig=btn.textContent;btn.disabled=true;btn.textContent='获取中…';fetch('/api/upstream/models?name='+encodeURIComponent(name),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(r=>{if(!r.ok){return r.text().then(t=>{throw new Error(t||('HTTP '+r.status))})}return r.json()}).then(d=>{const arr=Array.isArray(d.models)?d.models:[];if(arr.length===0){alert('上游未返回任何模型');return}input.value=arr.join(', ');updateUpstreamCardSummary(input);syncUpstreamOptions();btn.textContent='已填充 '+arr.length+' 个'}).catch(e=>{alert('获取失败: '+(e&&e.message?e.message:e))}).finally(()=>{btn.disabled=false;btn.textContent=orig})}
+function syncUpstreamOptions(){const blanks=[...document.querySelectorAll('#aliasTable tbody tr')].filter(tr=>{const k=tr.querySelector('[data-field="key"]');return k&&!k.value.trim()}).length;collectAliases();collectUpstreams();modelListByUpstream=buildModelListByUpstreamFromCustomModels();renderAliasTable();for(let i=0;i<blanks;i++)addAliasRow()}function fetchUpstreamModels(btn){const card=btn.closest('.upstream-item');if(!card)return;const name=(card.querySelector('[data-field="name"]')||{}).value?.trim()||'';const baseURL=(card.querySelector('[data-field="base_url"]')||{}).value?.trim()||'';if(!baseURL){alert('请先填写 Base URL');return}const apiKey=(card.querySelector('[data-field="api_key"]')||{}).value||'';const apiType=(card.querySelector('[data-field="api_type"]')||{}).value||'openai';const input=card.querySelector('[data-field="custom_models"]');const body={base_url:baseURL,api_type:apiType};if(apiKey)body.api_key=apiKey;const orig=btn.textContent;btn.disabled=true;btn.textContent='获取中…';const ctrl=new AbortController();const timer=setTimeout(()=>ctrl.abort(),12000);fetch('/api/upstream/models?name='+encodeURIComponent(name),{method:'POST',signal:ctrl.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(r=>{if(!r.ok){return r.text().then(t=>{throw new Error(t||('HTTP '+r.status))})}return r.json()}).then(d=>{const arr=Array.isArray(d.models)?d.models:[];if(arr.length===0){alert('上游未返回任何模型');return}input.value=arr.join(', ');updateUpstreamCardSummary(input);syncUpstreamOptions();btn.textContent='已填充 '+arr.length+' 个'}).catch(e=>{alert('获取失败: '+((e&&e.name==='AbortError')?'请求超时（12 秒）':(e&&e.message?e.message:e)))}).finally(()=>{clearTimeout(timer);btn.disabled=false;btn.textContent=orig})}
 
 function modelsForUpstream(name){const resolved=(name||'').trim();return modelListByUpstream[resolved]||[]}
 function upstreamSelectHtml(selected){const names=Object.keys(upstreamData).sort();if(names.length===0)return '<select data-field="upstream" class="m-select" disabled><option value="">（未配置上游）</option></select>';let h='<select data-field="upstream" class="m-select" onchange="onAliasUpstreamChange(this)"><option value="">-- 选择上游 --</option>';for(const name of names){h+='<option value="'+esc(name)+'"'+(selected===name?' selected':'')+'>'+esc(name)+'</option>'}h+='</select>';return h}
-function modelSelectHtml(selected,upstreamName){if(!upstreamName)return '<select data-field="val" class="m-select" disabled><option value="">-- 选择模型 --</option></select>';const models=modelsForUpstream(upstreamName);if(models.length===0)return '<select data-field="val" class="m-select" disabled><option value="">（未配置模型）</option></select>';let h='<select data-field="val" class="m-select"><option value="">-- 选择模型 --</option>';let found=!selected;for(const m of models){if(selected===m)found=true;h+='<option value="'+esc(m)+'"'+(selected===m?' selected':'')+'>'+esc(m)+'</option>'}if(selected&&!found)h+='<option value="'+esc(selected)+'" selected>'+esc(selected)+' (自定义)</option>';h+='</select>';return h}
+function modelSelectHtml(selected,upstreamName){if(!upstreamName)return '<select data-field="val" class="m-select" disabled><option value="">-- 选择模型 --</option></select>';const models=modelsForUpstream(upstreamName);if(models.length===0)return '<select data-field="val" class="m-select" disabled><option value="">（未配置模型）</option></select>';let h='<select data-field="val" class="m-select" onchange="onAliasModelChange(this)"><option value="">-- 选择模型 --</option>';let found=!selected;for(const m of models){if(selected===m)found=true;h+='<option value="'+esc(m)+'"'+(selected===m?' selected':'')+'>'+esc(m)+'</option>'}if(selected&&!found)h+='<option value="'+esc(selected)+'" selected>'+esc(selected)+' (自定义)</option>';h+='</select>';return h}
 // Alias proxy dropdowns use proxyRef as the value. A legacy addr-only or name reference is mapped to its
 // proxy (same lookup order as Go findSocks5Proxy) so it is not shown as invalid.
 function socks5ProxyOptionsHtml(field,selected){const list=socks5Data.filter(p=>p&&p.addr&&String(p.addr).trim());const ref=String(selected||'').trim();const match=ref&&(list.find(p=>proxyRef(p)===ref)||list.find(p=>p.addr===ref)||list.find(p=>p.name&&p.name===ref));const cur=match?proxyRef(match):ref;let h='<select data-field="'+field+'" class="m-select"><option value="">直连</option>';for(const p of list){const r=proxyRef(p);h+='<option value="'+esc(r)+'"'+(cur===r?' selected':'')+'>'+esc(proxyLabel(p))+'</option>'}if(ref&&!match)h+='<option value="'+esc(ref)+'" selected>'+esc(ref)+' (已失效)</option>';h+='</select>';return h}
 function socks5SelectHtml(selected){return socks5ProxyOptionsHtml('socks5_proxy',selected)}
 function renderAliasTable(){const tb=document.querySelector('#aliasTable tbody');const ks=Object.keys(aliasData);if(!ks.length){tb.innerHTML='<tr><td colspan="5" class="empty-hint">暂无别名配置</td></tr>';return}const sortedUpstreams=Object.keys(upstreamData).sort();const aliasUp=sortedUpstreams[0]||'';tb.innerHTML=ks.map(k=>{const entry=aliasData[k]||{target_model:'',upstream:'',socks5_proxy:''};const upName=entry.upstream||aliasUp;return '<tr><td><input value="'+esc(k)+'" data-field="key"></td><td>'+upstreamSelectHtml(upName)+'</td><td>'+modelSelectHtml(entry.target_model||'',upName)+'</td><td>'+socks5SelectHtml(entry.socks5_proxy||'')+'</td><td><button class="btn btn-danger" onclick="delAlias(this)">删除</button></td></tr>'}).join('')}
-function onAliasUpstreamChange(sel){const row=sel.closest('tr');const curVal=(row.querySelector('[data-field="val"]')||{}).value?.trim()||'';const vSel=row.querySelector('[data-field="val"]');if(vSel){const newSel=document.createElement('span');newSel.innerHTML=modelSelectHtml(curVal,sel.value);const replaced=vSel.closest('span');if(replaced){replaced.replaceWith(newSel.firstChild)}else{vSel.outerHTML=newSel.innerHTML}}}
+function onAliasUpstreamChange(sel){const row=sel.closest('tr');const curVal=(row.querySelector('[data-field="val"]')||{}).value?.trim()||'';const vSel=row.querySelector('[data-field="val"]');if(vSel){const newSel=document.createElement('span');newSel.innerHTML=modelSelectHtml(curVal,sel.value);const replaced=vSel.closest('span');if(replaced){replaced.replaceWith(newSel.firstChild)}else{vSel.outerHTML=newSel.innerHTML}}const after=row.querySelector('[data-field="val"]');if(after)onAliasModelChange(after)}
+// 先选上游和模型、还没填别名时，用模型名自动填充别名（不覆盖用户已填的内容）。
+function onAliasModelChange(sel){const row=sel.closest('tr');if(!row)return;const key=row.querySelector('[data-field="key"]');if(!key)return;const model=(sel.value||'').trim();if(!model)return;if(!key.value.trim()){key.value=model;key.dispatchEvent(new Event('input',{bubbles:true}))}}
 function addAliasRow(){collectUpstreams();collectSocks5();const tb=document.querySelector('#aliasTable tbody');if(tb.querySelector('.empty-hint'))tb.innerHTML='';const sortedUpstreams=Object.keys(upstreamData).sort();const defaultUp=(sortedUpstreams.length&&sortedUpstreams[0])||'';tb.insertAdjacentHTML('beforeend','<tr><td><input value="" placeholder="例如: gpt-5.5" data-field="key"></td><td>'+upstreamSelectHtml(defaultUp)+'</td><td>'+modelSelectHtml('', defaultUp)+'</td><td>'+socks5SelectHtml('')+'</td><td><button class="btn btn-danger" onclick="delAlias(this)">删除</button></td></tr>')}
-function delAlias(btn){const row=btn.closest('tr');const ki=row.querySelector('[data-field="key"]');if(ki&&ki.value&&aliasData[ki.value])delete aliasData[ki.value];row.remove();if(!Object.keys(aliasData).length)document.querySelector('#aliasTable tbody').innerHTML='<tr><td colspan="5" class="empty-hint">暂无别名配置</td></tr>'}
+function delAlias(btn){const row=btn.closest('tr');const tb=row.parentElement;row.remove();if(!tb||!tb.querySelector('tr')){if(tb)tb.innerHTML='<tr><td colspan="5" class="empty-hint">暂无别名配置</td></tr>';aliasData={}}else{collectAliases()}}
 function collectAliases(){const r={};const rows=document.querySelectorAll('#aliasTable tbody tr');for(let i=0;i<rows.length;i++){const tr=rows[i];const k=tr.querySelector('[data-field="key"]');if(!k||!k.value.trim())continue;const u=tr.querySelector('[data-field="upstream"]'),v=tr.querySelector('[data-field="val"]'),p=tr.querySelector('[data-field="socks5_proxy"]');const aliasKey=k.value.trim();const targetModel=v?v.value.trim():'';const upstreamName=u?u.value.trim():'';const socks5Proxy=p?p.value.trim():'';if(targetModel||upstreamName||socks5Proxy)r[aliasKey]={target_model:targetModel,upstream:upstreamName,socks5_proxy:socks5Proxy}}aliasData=r;return r}
 
 
@@ -8883,7 +9858,7 @@ async function saveConfig(section){const aliasRows=[...document.querySelectorAll
 function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML.replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
 function showToast(msg,t){const e=document.getElementById('toast');e.textContent=msg;e.className=t+' show';clearTimeout(e._tid);e._tid=setTimeout(()=>e.classList.remove('show'),2500)}
 async function resetStats(){if(!confirm('确认清空所有 Token 统计？\n此操作不可撤销。'))return;const s=document.getElementById('resetStatus');s.textContent='清空中...';try{const r=await fetch('/api/stats',{method:'DELETE'});if(!r.ok)throw new Error(await r.text());document.getElementById('statsContent').innerHTML='<div class="empty-hint">暂无数据</div>';s.textContent='已清空';setTimeout(()=>s.textContent='',2000)}catch(e){s.textContent='失败: '+e.message}}
-async function loadStats(){try{const r=await fetch('/api/stats');const d=await r.json();const dm=d.daily?d.daily.models||{}:{};const dk=Object.keys(dm);const hist=d.history||[];let h='';const cols='<th>模型</th><th>请求数</th><th>输入 Token</th><th>输出 Token</th><th>总计 Token</th>';function row(k,m){return '<tr><td>'+esc(k)+'</td><td>'+fmt(m.request_count)+'</td><td>'+fmt(m.prompt_tokens)+'</td><td>'+fmt(m.completion_tokens)+'</td><td>'+fmt(m.total_tokens)+'</td></tr>'}function sumRow(label,models){let r=0,p=0,c=0,t=0;for(const k in models){const m=models[k];if(!m)continue;r+=m.request_count;p+=m.prompt_tokens;c+=m.completion_tokens;t+=m.total_tokens}return '<tr style="font-weight:600"><td>'+label+'</td><td>'+fmt(r)+'</td><td>'+fmt(p)+'</td><td>'+fmt(c)+'</td><td>'+fmt(t)+'</td></tr>'}if(d.daily&&d.daily.date){h+='<div style="margin-bottom:16px;padding:10px 14px;background:var(--accent);color:#fff;border-radius:8px;font-size:13px">📊 今日统计 ('+esc(d.daily.date)+')：请求 '+fmt(d.daily.total_requests)+' 次</div>'}if(dk.length>0){h+='<h3 style="font-size:14px;font-weight:600;margin:0 0 8px">今日模型用量</h3><table class="tbl"><thead><tr>'+cols+'</tr></thead><tbody>';for(const k of dk){if(dm[k])h+=row(k,dm[k])}h+=sumRow('今日合计',dm);h+='</tbody></table>'}if(hist.length>0){h+='<hr style="border:none;border-top:1px solid var(--border);margin:20px 0">';const recent=hist.slice(0,7);h+='<h3 style="font-size:14px;font-weight:600;margin:0 0 8px">最近 '+recent.length+' 天</h3><table class="tbl"><thead><tr><th>日期</th><th>请求数</th><th>输入 Token</th><th>输出 Token</th></tr></thead><tbody>';for(const day of recent){let r=0,p=0,c=0;for(const k in day.models||{}){const m=day.models[k];if(!m)continue;r+=m.request_count;p+=m.prompt_tokens;c+=m.completion_tokens}h+='<tr><td>'+esc(day.date)+'</td><td>'+fmt(r)+'</td><td>'+fmt(p)+'</td><td>'+fmt(c)+'</td></tr>'}h+='</tbody></table>';if(hist.length>7){const all={};for(const day of hist){for(const k in day.models||{}){const m=day.models[k];if(!m)continue;if(!all[k])all[k]={request_count:0,prompt_tokens:0,completion_tokens:0,total_tokens:0};all[k].request_count+=m.request_count;all[k].prompt_tokens+=m.prompt_tokens;all[k].completion_tokens+=m.completion_tokens;all[k].total_tokens+=m.total_tokens}}h+='<h3 style="font-size:14px;font-weight:600;margin:16px 0 8px">近 '+hist.length+' 天模型汇总</h3><table class="tbl"><thead><tr>'+cols+'</tr></thead><tbody>';for(const k of Object.keys(all).sort())h+=row(k,all[k]);h+=sumRow('合计',all);h+='</tbody></table>'}}if(!dk.length&&!hist.length)h='<div class="empty-hint">暂无数据</div>';document.getElementById('statsContent').innerHTML=h}catch(e){document.getElementById('statsContent').innerHTML='<div class="empty-hint">加载失败</div>'}}
+async function loadStats(){try{const r=await fetch('/api/stats');const d=await r.json();const dm=d.daily?d.daily.models||{}:{};const dk=Object.keys(dm);const hist=d.history||[];let h='';const cols='<th>模型</th><th>请求数</th><th>输入 Token</th><th>输出 Token</th><th>总计 Token</th>';function row(k,m){return '<tr><td>'+esc(k)+'</td><td>'+fmt(m.request_count)+'</td><td>'+fmt(m.prompt_tokens)+'</td><td>'+fmt(m.completion_tokens)+'</td><td>'+fmt(m.total_tokens)+'</td></tr>'}function sumRow(label,models){let r=0,p=0,c=0,t=0;for(const k in models){const m=models[k];if(!m)continue;r+=m.request_count;p+=m.prompt_tokens;c+=m.completion_tokens;t+=m.total_tokens}return '<tr style="font-weight:600"><td>'+label+'</td><td>'+fmt(r)+'</td><td>'+fmt(p)+'</td><td>'+fmt(c)+'</td><td>'+fmt(t)+'</td></tr>'}if(d.daily&&d.daily.date){h+='<div style="margin-bottom:16px;padding:10px 14px;background:var(--accent);color:#fff;border-radius:8px;font-size:13px">📊 今日统计 ('+esc(d.daily.date)+')：请求 '+fmt(d.daily.total_requests)+' 次</div>'}if(dk.length>0){h+='<h3 style="font-size:14px;font-weight:600;margin:0 0 8px">今日模型用量</h3><table class="tbl"><thead><tr>'+cols+'</tr></thead><tbody>';for(const k of dk){if(dm[k])h+=row(k,dm[k])}h+=sumRow('今日合计',dm);h+='</tbody></table>'}if(hist.length>0){h+='<hr style="border:none;border-top:1px solid var(--border);margin:20px 0">';const recent=hist.slice(0,7);h+='<h3 style="font-size:14px;font-weight:600;margin:0 0 8px">最近 '+recent.length+' 天</h3><table class="tbl"><thead><tr><th>日期</th><th>请求数</th><th>输入 Token</th><th>输出 Token</th><th>总计 Token</th></tr></thead><tbody>';for(const day of recent){let r=0,p=0,c=0,t=0;for(const k in day.models||{}){const m=day.models[k];if(!m)continue;r+=m.request_count;p+=m.prompt_tokens;c+=m.completion_tokens;t+=m.total_tokens}h+='<tr><td>'+esc(day.date)+'</td><td>'+fmt(r)+'</td><td>'+fmt(p)+'</td><td>'+fmt(c)+'</td><td>'+fmt(t)+'</td></tr>'}h+='</tbody></table>';if(hist.length>7){const all={};for(const day of hist){for(const k in day.models||{}){const m=day.models[k];if(!m)continue;if(!all[k])all[k]={request_count:0,prompt_tokens:0,completion_tokens:0,total_tokens:0};all[k].request_count+=m.request_count;all[k].prompt_tokens+=m.prompt_tokens;all[k].completion_tokens+=m.completion_tokens;all[k].total_tokens+=m.total_tokens}}h+='<h3 style="font-size:14px;font-weight:600;margin:16px 0 8px">近 '+hist.length+' 天模型汇总</h3><table class="tbl"><thead><tr>'+cols+'</tr></thead><tbody>';for(const k of Object.keys(all).sort())h+=row(k,all[k]);h+=sumRow('合计',all);h+='</tbody></table>'}}if(!dk.length&&!hist.length)h='<div class="empty-hint">暂无数据</div>';document.getElementById('statsContent').innerHTML=h}catch(e){document.getElementById('statsContent').innerHTML='<div class="empty-hint">加载失败</div>'}}
 function fmt(n){return n.toString().replace(/\B(?=(\d{3})+(?!\d))/g,',')}window.onload=function(){loadConfig();loadStats()};setInterval(loadStats,5000);document.addEventListener('visibilitychange',function(){if(!document.hidden)loadStats()});
 </script>
 </body>
@@ -8919,6 +9894,7 @@ func main() {
 		log.Printf("管理面板: http://localhost:%s/ （无密码）", port)
 	}
 	log.Printf("===================")
+	startStatsSaver()
 	http.HandleFunc("/v1/chat/completions", chatCompletionsHandler)
 	http.HandleFunc("/v1/images/generations", imagesGenerationsHandler)
 	http.HandleFunc("/v1/images/edits", imagesEditsHandler)
@@ -8933,8 +9909,25 @@ func main() {
 	http.HandleFunc("/api/upstream/test", requireAuth(upstreamModelTestHandler))
 	http.HandleFunc("/api/upstream/models", requireAuth(upstreamModelsHandler))
 	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("OK"))
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		upstreams := upstreamReachability()
+		allReachable := true
+		for _, ok := range upstreams {
+			if !ok {
+				allReachable = false
+				break
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"status":                  "ok",
+			"all_upstreams_reachable": allReachable,
+			"upstreams":               upstreams,
+		})
 	})
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {

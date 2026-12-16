@@ -8,12 +8,12 @@
 - **三种上游类型**：`openai`（Chat）、`anthropic`（Messages）、`openai-responses`（Responses）。入口与上游同协议时直通，不同时自动转换消息、工具调用、thinking / reasoning、SSE 流式事件
 - **Codex 兼容**：支持 Codex 的 Responses Lite 请求（工具目录放在 `input` 的 `additional_tools` 里、`exec` 等 `custom` 工具），即使上游只是 Chat 协议（如 DeepSeek）也能用，见下文
 - **Anthropic 自动 Prompt Caching**：上游是 Anthropic 时，网关自动补全块级缓存断点，OpenAI / Responses 客户端也能命中缓存
-- **多上游管理**：按名称区分，每个上游支持多 API Key 轮询
+- **多上游管理**：按名称区分，每个上游支持多 API Key；Key 有两种使用模式（顺序循环 / 故障后切换），遇到 401 自动剔除失效 Key，遇到 402 自动换 Key 重试
 - **模型别名（严格）**：客户端只能使用 `model_alias` 里配置的别名，裸上游模型名一律返回 400。别名把请求模型名映射到上游实际模型，支持跨上游路由和独立代理出口
 - **模型唯一来源 = custom_models**：每个上游的 `custom_models` 由用户手工填写或点"获取模型列表"拉取，启动 / 重载不再自动联网拉取
 - **按模型代理出口**：保存 SOCKS5 代理，每个别名可独立选择出口，默认直连
 - **智能重试**：429 / 502 / 503 / 504 自动重试。多 Key 立即切下一把不等待；单 Key 走指数退避（1→2→4…→30s 封顶）。不解析 `Retry-After`
-- **流式透传**：SSE 逐事件转发，不缓冲整条响应
+- **流式透传**：SSE 逐事件转发，不缓冲整条响应；上游 60 秒内没有首字会自动断开并重试一次
 - **Token 统计**：记录请求数与输入 / 输出 token，按模型分类；保留今日明细和最近 29 天历史，持久化到 `stats.json`
 - **管理面板**：内嵌 Web UI，无外部资源依赖；支持热加载配置、统计、上游 / 别名 / 代理管理、模型与出口连通性测试；可选密码认证
 
@@ -35,6 +35,7 @@ go run main.go -port 8080 -password mypass
 2. "自定义模型"字段：手工填写，或点"获取模型列表"由后端实时调用上游 `/models` 并填入
 3. 保存上游配置
 4. "模型映射" → 添加别名（请求名）→ 选上游 → 选实际模型（该上游的 `custom_models`）→ 可选代理出口
+   - 别名留空时，选择模型后会自动用模型名填充别名
 5. 保存后，客户端用这个别名请求 `/v1/*` 即可
 
 ## 命令行参数
@@ -58,7 +59,7 @@ go run main.go -port 8080 -password mypass
 | `/v1/images/generations` | POST | 图片生成，转发到 OpenAI 兼容上游的 `/images/generations` |
 | `/v1/images/edits` | POST | 图片编辑（multipart），转发到上游 `/images/edits` |
 | `/v1/models` | GET | 列出可用模型（只列别名，不暴露上游 `custom_models`） |
-| `/health` | GET | 健康检查，返回 `OK` |
+| `/health` | GET | 健康检查。返回 JSON：`status`、`all_upstreams_reachable`、各上游的 TCP 可达性（结果缓存 30 秒） |
 | `/login`、`/logout` | GET/POST、POST | 管理面板登录 / 退出 |
 
 图片接口只支持 `api_type` 为 `openai` 的上游；Anthropic / Responses 型上游没有标准图片端点。图片请求按次数统计，不计 token。
@@ -111,6 +112,7 @@ go run main.go -port 8080 -password mypass
       "api_key": "sk-ant-xxx",
       "api_type": "anthropic",
       "custom_models": ["claude-sonnet-4-5"],
+      "key_mode": "failover",
       "disable_anthropic_auto_cache": false
     },
     "responses-main": {
@@ -133,6 +135,7 @@ go run main.go -port 8080 -password mypass
   - `api_key`：每行一个，可配多个，轮询分发
   - `api_type`：`openai`、`anthropic` 或 `openai-responses`，默认 `openai`
   - `custom_models`：该上游的模型列表，是模型唯一来源
+  - `key_mode`：多 Key 使用模式。留空或 `round_robin` 为顺序循环（每个请求用下一把）；`failover` 为故障后切换（固定用当前 Key，只有它失败才换）
   - `responses_reasoning_format`：仅 Responses 上游。空值用标准 `reasoning.effort`，`legacy_reasoning_effort` 用兼容字段 `reasoning_effort`
   - `disable_anthropic_auto_cache`：仅 Anthropic 上游。默认 `false`，即启用自动缓存；设为 `true` 关闭，见下文
 
@@ -140,10 +143,18 @@ go run main.go -port 8080 -password mypass
 
 ### API Key 多 Key 轮询
 
-`api_key` 支持多行写入多个 Key。某个 Key 触发 429 / 502 / 503 / 504 时：
+`api_key` 支持多行写入多个 Key。用 `key_mode` 选择使用方式：
 
-- 有多把 Key：立即切下一把，不等待
-- 只有一把 Key：指数退避重试（1s → 2s → 4s … 30s 封顶）
+| 模式 | 行为 |
+|---|---|
+| 顺序循环（默认，`round_robin`） | 每个请求按顺序用下一把 Key，分摊额度 |
+| 故障后切换（`failover`） | 固定使用当前 Key，只有它失败才切到下一把并固定下来 |
+
+两种模式下的失败处理：
+
+- **401**：该 Key 被视为失效，从轮询中剔除（配置保存 / 重载时恢复）；全部失效后向下游返回 401，且不再请求上游
+- **402**：不剔除 Key（余额可能恢复），本轮请求内换一把没试过的 Key 立即重试；所有 Key 都 402 才返回 402。每把 Key 每个请求只试一次，不会无限重试
+- **429 / 502 / 503 / 504**：有多把 Key 时立即切下一把；只有一把时指数退避（1s → 2s → 4s … 30s 封顶）
 
 ### 按模型选择 SOCKS5 出口
 
@@ -194,14 +205,16 @@ Codex 的新模型（如 `gpt-5.6-*`、`gpt-6.2-*`）使用 Responses Lite 形�
 
 ## 管理面板
 
-- **Token 统计**：显示今日按模型的请求数和输入 / 输出 token，下面是最近 7 天逐日表；历史超过 7 天时再显示"近 N 天模型汇总"（最多 29 天历史）。每 5 秒自动刷新，可清空
-- **上游配置**：可折叠卡片增删改上游，折叠摘要显示名称、协议、Base URL、Key 数和模型数
+页面按"统计 / 上游配置 / 模型映射 / 代理出口"分区，顶部有固定导航和吸顶标题栏，底部有常驻的保存栏（有未保存修改时会提示，离开页面前会拦截）。
+
+- **Token 统计**：显示今日按模型的请求数和输入 / 输出 / 总计 token，下面是最近 7 天逐日表；历史超过 7 天时再显示"近 N 天模型汇总"（最多 29 天历史）。每 5 秒自动刷新，可清空
+- **上游配置**：可折叠卡片增删改上游，折叠摘要显示名称、协议、Base URL、Key 数和模型数；可设置 Key 使用模式（顺序循环 / 故障后切换）
 - **模型测试**：单个模型测试；"批量测试模型"勾选多个模型后并发测试，显示可用性和响应速度，并发数等于勾选数量，再次点击按钮收起
 - **Key 验证**："验证全部 Key"逐个检查 Key 有效 / 无效 / 受限，并可清理失效 Key
-- **模型映射**：配置别名路由、跨上游、代理出口
+- **模型映射**：配置别名路由、跨上游、代理出口；表格在窄屏下可横向滚动
 - **SOCKS5 代理**：增删代理条目；"测试全部出口"并发测试所有出口的连通性，也可单个测试
 - **推理力度映射**：位于模型映射底部的折叠高级设置
-- **完全自托管**：HTML / CSS / JS 都内嵌在 `main.go` 里，不引用外部 CDN、字体或图标，内网可用
+- **完全自托管**：HTML / CSS / JS 都内嵌在 `main.go` 里，不引用外部 CDN、字体或图标，内网可用；支持浅色 / 深色主题
 
 ## 目录结构
 
@@ -226,4 +239,11 @@ llm2api/
 - Anthropic 直通模式下，系统消息中的 `x-anthropic-billing-header` 会被自动清洗
 - 流式请求会自动注入 `stream_options.include_usage: true`，保证 token 统计准确
 - 网关不会把客户端的 `Accept-Encoding` 转给上游，由 Go 自行协商并自动解压。否则 Codex 带的 `zstd,gzip` 会让会压缩流的上游（如 DeepSeek 官方）返回压缩字节，网关读不到任何 SSE 行，Codex 收到空的 `response.incomplete`（`stream_ended_early`）
+- 流式请求在把数据交给下游之前会先等第一个有效 `data:` 行：上游 60 秒无首字、或 200 后直接关闭、或返回的不是 SSE（例如 JSON 错误体）时，网关会断开并重试一次；仍失败则返回明确的错误，而不是空的 `response.incomplete`
+- 每次重试前会重新读取别名配置：重试期间在管理面板切换了别名对应的模型 / 上游 / 代理，下一次重试立即使用新目标；如果别名被删除，立即向客户端返回 400（`model not found; only configured aliases are accepted`），不再继续重试
+- 所有上游 Key 都被拒绝时，下游收到的错误体会写明原因（`all upstream api keys were rejected` / `insufficient balance or quota`），不是泛化的 `upstream error`
+- `prompt_cache_key` 原样转给 Chat 上游，便于上游做缓存路由
+- JSON 接口（`/v1/chat/completions`、`/v1/messages`、`/v1/responses`）与图片编辑的请求体上限为 100 MB；超限返回 413，错误体带实际大小和上限
+- 管理面板"获取模型列表"对上游 `/models` 的请求最多等 10 秒（多 Key 轮换共用这个预算），超时直接报错，不会一直卡住
+- Token 统计写盘采用临时文件 + 改名，并在后台合并写入，避免并发写坏 `stats.json`
 - 所有别名必须显式指定上游；客户端只能用已配置的别名调 `/v1/*`
