@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -383,33 +386,37 @@ func upstreamKeyMode(upstream *UpstreamConfig) string {
 	return KeyModeRoundRobin
 }
 
-// stickyUpstreamKey 记录 failover 模式下当前固定的 Key（按上游名分组）。
+// 用实际模型分组，避免某个模型的 429 让其他模型也切换固定 Key。
+type upstreamModel struct {
+	name, model string
+}
+
 var (
 	stickyUpstreamKeyMu sync.Mutex
-	stickyUpstreamKey   = map[string]string{}
+	stickyUpstreamKey   = map[upstreamModel]string{}
 )
 
-func upstreamStickyKey(name string) (string, bool) {
+func upstreamStickyKey(name, model string) (string, bool) {
 	stickyUpstreamKeyMu.Lock()
 	defer stickyUpstreamKeyMu.Unlock()
-	key, ok := stickyUpstreamKey[effectiveUpstreamName(name)]
+	key, ok := stickyUpstreamKey[upstreamModel{effectiveUpstreamName(name), model}]
 	return key, ok
 }
 
-func setStickyUpstreamKey(name, key string) {
+func setStickyUpstreamKey(name, model, key string) {
 	stickyUpstreamKeyMu.Lock()
-	stickyUpstreamKey[effectiveUpstreamName(name)] = key
+	stickyUpstreamKey[upstreamModel{effectiveUpstreamName(name), model}] = key
 	stickyUpstreamKeyMu.Unlock()
 }
 
 func clearStickyUpstreamKeys() {
 	stickyUpstreamKeyMu.Lock()
-	stickyUpstreamKey = map[string]string{}
+	stickyUpstreamKey = map[upstreamModel]string{}
 	stickyUpstreamKeyMu.Unlock()
 }
 
 // advanceStickyUpstreamKey 在 failover 模式下把固定 Key 指向 failed 之后的第一把可用 Key。
-func advanceStickyUpstreamKey(name string, upstream *UpstreamConfig, failed string) {
+func advanceStickyUpstreamKey(name, model string, upstream *UpstreamConfig, failed string) {
 	if upstreamKeyMode(upstream) != KeyModeFailover {
 		return
 	}
@@ -429,29 +436,33 @@ func advanceStickyUpstreamKey(name string, upstream *UpstreamConfig, failed stri
 		cand := all[((pos+step)%len(all)+len(all))%len(all)]
 		for _, k := range valid {
 			if k == cand {
-				setStickyUpstreamKey(name, cand)
+				setStickyUpstreamKey(name, model, cand)
 				return
 			}
 		}
 	}
-	setStickyUpstreamKey(name, valid[0])
+	setStickyUpstreamKey(name, model, valid[0])
 }
 
 func selectUpstreamAPIKey(name string, upstream *UpstreamConfig) (string, int, []string) {
+	return selectModelAPIKey(name, "", upstream)
+}
+
+func selectModelAPIKey(name, model string, upstream *UpstreamConfig) (string, int, []string) {
 	keys := validUpstreamAPIKeys(name, upstream)
 	if len(keys) == 0 {
 		return "", -1, nil
 	}
 	if upstreamKeyMode(upstream) == KeyModeFailover {
 		// 固定模式：优先沿用当前 Key，只有它不可用了才换。
-		if sticky, ok := upstreamStickyKey(name); ok {
+		if sticky, ok := upstreamStickyKey(name, model); ok {
 			for i, k := range keys {
 				if k == sticky {
 					return k, i, keys
 				}
 			}
 		}
-		setStickyUpstreamKey(name, keys[0])
+		setStickyUpstreamKey(name, model, keys[0])
 		return keys[0], 0, keys
 	}
 	idx := nextUpstreamAPIKeyIndex(name, len(keys))
@@ -460,7 +471,7 @@ func selectUpstreamAPIKey(name string, upstream *UpstreamConfig) (string, int, [
 
 // disabledUpstreamKeys 记录被上游以 401 拒绝的 Key（按上游名分组）。
 // 401 代表凭据本身失效，剔除后不再参与轮询；配置重新保存 / 重载时清空。
-// 402（余额 / 额度不足）不写入这里：它可能是临时的，按 429 的方式只在本轮换 Key。
+// 402 只在本次请求内跳过，429 则按上游、实际模型和 Key 单独冷却。
 var (
 	disabledUpstreamKeysMu sync.Mutex
 	disabledUpstreamKeys   = map[string]map[string]struct{}{}
@@ -492,15 +503,15 @@ func clearDisabledUpstreamKeys() {
 	disabledUpstreamKeysMu.Unlock()
 }
 
-// validUpstreamAPIKeys 返回该上游当前可用的 Key（已剔除 401 / 402 拒绝的）。
+// validUpstreamAPIKeys 只剔除 401 拒绝的 Key。429 冷却中的 Key 仍是有效候选。
 func validUpstreamAPIKeys(name string, upstream *UpstreamConfig) []string {
 	keys := getUpstreamAPIKeys(upstream)
 	if len(keys) == 0 {
 		return nil
 	}
 	disabledUpstreamKeysMu.Lock()
+	defer disabledUpstreamKeysMu.Unlock()
 	set := disabledUpstreamKeys[effectiveUpstreamName(name)]
-	disabledUpstreamKeysMu.Unlock()
 	if len(set) == 0 {
 		return keys
 	}
@@ -693,9 +704,177 @@ func nextRetryDelay(delay time.Duration) time.Duration {
 	return delay
 }
 
-func shouldRetryUpstreamStatus(status int) bool {
+type upstreamRateLimitScope struct {
+	upstreamModel
+	baseURL string
+}
+
+func rateLimitScope(name, model string, upstream *UpstreamConfig) upstreamRateLimitScope {
+	return upstreamRateLimitScope{upstreamModel{effectiveUpstreamName(name), model}, upstream.BaseURL}
+}
+
+type upstreamRateLimitKey struct {
+	upstreamRateLimitScope
+	key string
+}
+
+type upstreamKeyCooldown struct {
+	until    time.Time
+	fallback time.Duration
+}
+
+var (
+	upstreamCooldownMu        sync.Mutex
+	upstreamCooldowns         = map[upstreamRateLimitKey]upstreamKeyCooldown{}
+	upstreamCooldownLastPrune time.Time
+)
+
+// Retry-After 支持整秒和 HTTP 日期。已到期的日期允许立即重试。
+func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, false
+	}
+	for _, c := range value {
+		if c < '0' || c > '9' {
+			date, err := http.ParseTime(value)
+			if err != nil {
+				return 0, false
+			}
+			return max(date.Sub(now), 0), true
+		}
+	}
+	const maxDelay = time.Duration(1<<63 - 1)
+	seconds, err := strconv.ParseUint(value, 10, 64)
+	if err != nil || seconds > uint64(maxDelay/time.Second) {
+		return maxDelay, true
+	}
+	return time.Duration(seconds) * time.Second, true
+}
+
+func (scope upstreamRateLimitScope) record429(key, retryAfter string, started time.Time) time.Time {
+	now := time.Now()
+	delay, hasRetryAfter := parseRetryAfter(retryAfter, now)
+	upstreamCooldownMu.Lock()
+	defer upstreamCooldownMu.Unlock()
+	// 保留短期的退避历史，空闲的旧模型或 Key 不会长期累积。
+	if now.Sub(upstreamCooldownLastPrune) >= time.Minute {
+		for k, c := range upstreamCooldowns {
+			if now.Sub(c.until) >= time.Minute {
+				delete(upstreamCooldowns, k)
+			}
+		}
+		upstreamCooldownLastPrune = now
+	}
+	id := upstreamRateLimitKey{scope, key}
+	cooldown := upstreamCooldowns[id]
+	if !hasRetryAfter {
+		// 同一批在途请求只推进一次退避，避免并发 429 将 1 秒瞬间累加到 30 秒。
+		if cooldown.until.After(started) {
+			return cooldown.until
+		}
+		if now.Sub(cooldown.until) >= time.Minute {
+			cooldown.fallback = 0
+		}
+		delay = nextRetryDelay(cooldown.fallback)
+		cooldown.fallback = delay
+	}
+	// 同时收到多个 429 时，较短的通知不可覆盖较长的冷却。
+	if until := now.Add(delay); until.After(cooldown.until) {
+		cooldown.until = until
+	}
+	upstreamCooldowns[id] = cooldown
+	return cooldown.until
+}
+
+func (scope upstreamRateLimitScope) recordSuccess(key string, started time.Time) {
+	upstreamCooldownMu.Lock()
+	defer upstreamCooldownMu.Unlock()
+	id := upstreamRateLimitKey{scope, key}
+	if c, ok := upstreamCooldowns[id]; ok && !c.until.After(started) {
+		delete(upstreamCooldowns, id)
+	}
+}
+
+type upstreamKeyChoice struct {
+	key     string
+	index   int
+	keys    []string
+	wait    time.Duration
+	blocked int
+}
+
+func (scope upstreamRateLimitScope) handle429(ctx context.Context, resp *http.Response, choice upstreamKeyChoice, started time.Time, clientAPI, proxyLabel string) (string, int) {
+	until := scope.record429(choice.key, resp.Header.Get("Retry-After"), started)
+	resp.Body.Close()
+	logWithClientKeyf(ctx, "[upstream retry] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s status=429 retry_at=%s", clientAPI, clientIPFromContext(ctx), scope.name, scope.model, formatUpstreamAPIKeySlot(choice.index, len(choice.keys)), proxyLabel, until.Format(time.RFC3339Nano))
+	return rotateUpstreamAPIKey(choice.keys, choice.index)
+}
+
+// 从当前首选 Key 开始找。全部冷却时记住最早恢复的 Key，唤醒后优先检查它。
+func (scope upstreamRateLimitScope) readyUpstreamKey(upstream *UpstreamConfig, preferred string, triedPaymentKeys map[string]struct{}) upstreamKeyChoice {
+	keys := validUpstreamAPIKeys(scope.name, upstream)
+	if len(keys) == 0 && len(getUpstreamAPIKeys(upstream)) > 0 {
+		return upstreamKeyChoice{blocked: http.StatusUnauthorized}
+	}
+	if len(triedPaymentKeys) > 0 {
+		eligible := keys[:0]
+		for _, key := range keys {
+			if _, tried := triedPaymentKeys[key]; !tried {
+				eligible = append(eligible, key)
+			}
+		}
+		if len(eligible) == 0 {
+			return upstreamKeyChoice{blocked: http.StatusPaymentRequired}
+		}
+		keys = eligible
+	}
+	upstreamCooldownMu.Lock()
+	defer upstreamCooldownMu.Unlock()
+	now := time.Now()
+	if len(keys) == 0 {
+		// 不要求鉴权的上游也按单 Key 冷却。
+		return upstreamKeyChoice{index: -1, wait: max(upstreamCooldowns[upstreamRateLimitKey{scope, ""}].until.Sub(now), 0)}
+	}
+	start := 0
+	for i, k := range keys {
+		if k == preferred {
+			start = i
+			break
+		}
+	}
+	var earliest upstreamKeyChoice
+	for offset := range keys {
+		i := (start + offset) % len(keys)
+		key := keys[i]
+		wait := max(upstreamCooldowns[upstreamRateLimitKey{scope, key}].until.Sub(now), 0)
+		choice := upstreamKeyChoice{key: key, index: i, keys: keys, wait: wait}
+		if wait == 0 {
+			return choice
+		}
+		if earliest.wait == 0 || wait < earliest.wait {
+			earliest = choice
+		}
+	}
+	return earliest
+}
+
+func waitForKeyCooldown(ctx context.Context, delay time.Duration, configChanged <-chan struct{}) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-configChanged:
+		return nil
+	case <-timer.C:
+		return nil
+	}
+}
+
+func shouldRetryUpstream5xx(status int) bool {
 	switch status {
-	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusInternalServerError:
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusInternalServerError:
 		return true
 	default:
 		return false
@@ -810,13 +989,14 @@ type ttfbReadCloser struct {
 	keySlot    string
 	proxyLabel string
 	ip         string
+	clientKey  string
 }
 
 func (r *ttfbReadCloser) Read(p []byte) (int, error) {
 	n, err := r.inner.Read(p)
 	r.once.Do(func() {
 		ttfb := time.Since(r.start)
-		log.Printf("[ttfb] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s ttfb=%s", r.clientAPI, r.ip, r.upstream, r.model, r.keySlot, r.proxyLabel, ttfb.Round(time.Millisecond))
+		log.Printf("[ttfb] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s ttfb=%s client_key=%s", r.clientAPI, r.ip, r.upstream, r.model, r.keySlot, r.proxyLabel, ttfb.Round(time.Millisecond), r.clientKey)
 	})
 	return n, err
 }
@@ -895,7 +1075,7 @@ func fetchModelsFromUpstream(name string, cfg *UpstreamConfig) ([]ModelInfo, err
 			}
 			return models, nil
 		}
-		if shouldRetryUpstreamStatus(resp.StatusCode) && len(apiKeys) > 1 {
+		if (resp.StatusCode == http.StatusTooManyRequests || shouldRetryUpstream5xx(resp.StatusCode)) && len(apiKeys) > 1 {
 			lastErr = fmt.Errorf("models endpoint retryable status %d on key %s", resp.StatusCode, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)))
 			continue
 		}
@@ -1056,11 +1236,21 @@ var (
 	port       string
 	configPath = "config.json"
 	modelAlias = map[string]ModelAlias{}
+	// clientKeys 是客户端访问 /v1/* 用的密钥列表；为空时保持开放访问。
+	clientKeys = []ClientKey{}
 
 	reasoningEffortMap = map[string]string{}
 	debugMode          bool
 	configMu           sync.RWMutex
+	configFileMu       sync.Mutex // 串行化管理面板保存、重载及其对应的内存更新
+	configChanged      = make(chan struct{})
 )
+
+func configChangeSignal() <-chan struct{} {
+	configMu.RLock()
+	defer configMu.RUnlock()
+	return configChanged
+}
 
 // ======================== 客户端来源 IP ========================
 
@@ -1115,33 +1305,276 @@ func clientIP(r *http.Request) string {
 	return "-"
 }
 
-// ======================== 管理面板认证 ========================
+// ======================== 客户端 API 密钥认证 ========================
 
-var (
-	adminPassword string
-	sessions      = map[string]struct{}{}
-	sessionsMu    sync.Mutex
-)
+type clientKeyInfo struct {
+	Name string
+	Key  string
+}
 
-func requireAuth(next http.HandlerFunc) http.HandlerFunc {
+type clientKeyCtxKey struct{}
+
+func withClientKeyInfo(ctx context.Context, info clientKeyInfo) context.Context {
+	return context.WithValue(ctx, clientKeyCtxKey{}, info)
+}
+
+func clientKeyInfoFromContext(ctx context.Context) (clientKeyInfo, bool) {
+	if ctx == nil {
+		return clientKeyInfo{}, false
+	}
+	info, ok := ctx.Value(clientKeyCtxKey{}).(clientKeyInfo)
+	return info, ok
+}
+
+// clientKeyLogLabel 返回日志用的密钥标识："名称(掩码)"；未启用密钥认证时为 "-"。
+func clientKeyLogLabel(ctx context.Context) string {
+	if info, ok := clientKeyInfoFromContext(ctx); ok {
+		if info.Name != "" {
+			return info.Name + "(" + maskAPIKey(info.Key) + ")"
+		}
+		return maskAPIKey(info.Key)
+	}
+	return "-"
+}
+
+// logWithClientKeyf 在日志行末追加 client_key=<名称(掩码)>，便于按密钥用户排查。
+func logWithClientKeyf(ctx context.Context, format string, args ...any) {
+	log.Printf(format+" client_key=%s", append(args, clientKeyLogLabel(ctx))...)
+}
+
+// clientAPIKeyFromRequest 从请求头取客户端 API Key，兼容 OpenAI（Authorization: Bearer）与 Anthropic（x-api-key）。
+func clientAPIKeyFromRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(r.Header.Get("x-api-key")); v != "" {
+		return v
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if auth == "" {
+		return ""
+	}
+	if len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return auth
+}
+
+// findClientKey 按 Key 匹配已配置的客户端密钥（常量时间比较）。
+func findClientKey(key string) (ClientKey, bool) {
+	configMu.RLock()
+	keys := append([]ClientKey{}, clientKeys...)
+	configMu.RUnlock()
+	for _, ck := range keys {
+		if subtle.ConstantTimeCompare([]byte(ck.Key), []byte(key)) == 1 {
+			return ck, true
+		}
+	}
+	return ClientKey{}, false
+}
+
+func clientKeyAuthError(w http.ResponseWriter, r *http.Request, message string) {
+	w.Header().Set("WWW-Authenticate", `Bearer realm="llm2api"`)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusUnauthorized)
+	if strings.HasSuffix(strings.TrimRight(r.URL.Path, "/"), "/messages") {
+		json.NewEncoder(w).Encode(map[string]any{
+			"type":  "error",
+			"error": map[string]any{"type": "authentication_error", "message": message},
+		})
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{"message": message, "type": "invalid_request_error", "code": "invalid_api_key"},
+	})
+}
+
+// requireClientKey 校验客户端 API Key：未配置任何密钥时保持开放访问；
+// 一旦配置了密钥，所有 /v1/* 请求必须携带匹配的密钥。
+func requireClientKey(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if adminPassword == "" {
+		configMu.RLock()
+		configured := len(clientKeys) > 0
+		configMu.RUnlock()
+		if !configured {
 			next(w, r)
 			return
 		}
-		cookie, err := r.Cookie("session")
-		if err != nil || cookie.Value == "" {
-			http.Redirect(w, r, "/login", http.StatusFound)
+		key := clientAPIKeyFromRequest(r)
+		if key == "" {
+			log.Printf("[client auth] ip=%s path=%s missing api key", clientIP(r), r.URL.Path)
+			clientKeyAuthError(w, r, "missing api key")
 			return
 		}
-		sessionsMu.Lock()
-		_, ok := sessions[cookie.Value]
-		sessionsMu.Unlock()
+		ck, ok := findClientKey(key)
 		if !ok {
-			http.Redirect(w, r, "/login", http.StatusFound)
+			log.Printf("[client auth] ip=%s path=%s invalid api key=%s", clientIP(r), r.URL.Path, maskAPIKey(key))
+			clientKeyAuthError(w, r, "invalid api key")
 			return
+		}
+		next(w, r.WithContext(withClientKeyInfo(r.Context(), clientKeyInfo{Name: ck.Name, Key: ck.Key})))
+	}
+}
+
+// ======================== 管理面板认证 ========================
+
+const adminSessionIdleTimeout = 7 * 24 * time.Hour
+
+var (
+	adminPassword string
+	adminSessions = &adminSessionStore{lastSeen: make(map[string]time.Time)}
+)
+
+type adminSessionStore struct {
+	mu       sync.Mutex
+	lastSeen map[string]time.Time
+}
+
+// 会话表仅在内存中保存令牌的校验值和最后活跃时间。
+func adminSessionKey(token string) string {
+	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write([]byte("llm2api/admin-session/v1\x00" + adminPassword))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (s *adminSessionStore) pruneLocked(now time.Time) {
+	for key, lastSeen := range s.lastSeen {
+		if !now.Before(lastSeen.Add(adminSessionIdleTimeout)) {
+			delete(s.lastSeen, key)
+		}
+	}
+}
+
+// 只有成功登录创建新会话时才集中清理过期记录。
+func (s *adminSessionStore) create(key string, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLocked(now)
+	s.lastSeen[key] = now
+}
+
+// check 的 touch 参数只用于管理页面和普通 API，SSE 不刷新最后活跃时间。
+func (s *adminSessionStore) check(key string, now time.Time, touch bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lastSeen, ok := s.lastSeen[key]
+	if !ok || !now.Before(lastSeen.Add(adminSessionIdleTimeout)) {
+		return false
+	}
+	if touch && now.After(lastSeen) {
+		s.lastSeen[key] = now
+	}
+	return true
+}
+
+func (s *adminSessionStore) revoke(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.lastSeen, key)
+}
+
+const legacyAdminSessionCookie = "session"
+
+func adminSessionCookieName(r *http.Request) string {
+	// 同一主机上的 Cookie 跨端口共享。优先使用浏览器访问的端口，兼容容器端口映射。
+	p := port
+	if _, external, err := net.SplitHostPort(r.Host); err == nil {
+		p = external
+	}
+	if n, err := strconv.ParseUint(p, 10, 16); err == nil {
+		return "llm2api_session_" + strconv.FormatUint(n, 10)
+	}
+	return "llm2api_session"
+}
+
+func readAdminSessionCookie(r *http.Request) (*http.Cookie, error) {
+	cookie, err := r.Cookie(adminSessionCookieName(r))
+	if errors.Is(err, http.ErrNoCookie) {
+		return r.Cookie(legacyAdminSessionCookie)
+	}
+	return cookie, err
+}
+
+func setAdminSessionCookie(w http.ResponseWriter, r *http.Request, name, token string, now time.Time) {
+	c := &http.Cookie{
+		Name:     name,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(adminSessionIdleTimeout / time.Second),
+		Expires:  now.Add(adminSessionIdleTimeout),
+	}
+	if token == "" {
+		c.MaxAge = -1
+		c.Expires = time.Unix(1, 0).UTC()
+	}
+	http.SetCookie(w, c)
+}
+
+// 仅迁移或清除本实例已经验证过的旧 Cookie。
+// 其它端口或服务也可能使用 session，不能因校验失败就删除它。
+func clearOwnedLegacyAdminCookie(w http.ResponseWriter, r *http.Request, now time.Time) {
+	if cookie, err := r.Cookie(legacyAdminSessionCookie); err == nil && cookie.Value != "" {
+		if adminSessions.check(adminSessionKey(cookie.Value), now, false) {
+			setAdminSessionCookie(w, r, legacyAdminSessionCookie, "", now)
+		}
+	}
+}
+
+func requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if adminPassword != "" {
+			cookie, err := readAdminSessionCookie(r)
+			if err != nil || cookie.Value == "" {
+				http.Redirect(w, r, "/login", http.StatusFound)
+				return
+			}
+			now := time.Now().UTC()
+			if !adminSessions.check(adminSessionKey(cookie.Value), now, true) {
+				http.Redirect(w, r, "/login", http.StatusFound)
+				return
+			}
+			setAdminSessionCookie(w, r, adminSessionCookieName(r), cookie.Value, now)
+			if cookie.Name == legacyAdminSessionCookie {
+				setAdminSessionCookie(w, r, legacyAdminSessionCookie, "", now)
+			}
 		}
 		next(w, r)
+	}
+}
+
+func hasAdminSession(r *http.Request) bool {
+	if adminPassword == "" {
+		return true
+	}
+	cookie, err := readAdminSessionCookie(r)
+	if err != nil || cookie.Value == "" {
+		return false
+	}
+	return adminSessions.check(adminSessionKey(cookie.Value), time.Now(), false)
+}
+
+// GET 只检查（例如 SSE 重连失败后），POST 仅由用户在页面内交互时触发。
+func adminSessionHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	switch r.Method {
+	case http.MethodGet:
+		if !hasAdminSession(r) {
+			w.Header().Set("X-LLM2API-Session", "invalid")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	case http.MethodPost:
+		requireAuth(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})(w, r)
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 }
 
@@ -1154,6 +1587,7 @@ func generateToken() (string, error) {
 }
 
 func loginHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if adminPassword == "" {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
@@ -1172,10 +1606,14 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 			renderLoginPage(w, "创建会话失败")
 			return
 		}
-		sessionsMu.Lock()
-		sessions[token] = struct{}{}
-		sessionsMu.Unlock()
-		http.SetCookie(w, &http.Cookie{Name: "session", Value: token, Path: "/", HttpOnly: true})
+		now := time.Now().UTC()
+		adminSessions.create(adminSessionKey(token), now)
+		setAdminSessionCookie(w, r, adminSessionCookieName(r), token, now)
+		clearOwnedLegacyAdminCookie(w, r, now)
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	if hasAdminSession(r) {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
@@ -1183,18 +1621,168 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func logoutHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/login", http.StatusFound)
 		return
 	}
-	cookie, err := r.Cookie("session")
+	now := time.Now().UTC()
+	cookie, err := readAdminSessionCookie(r)
 	if err == nil && cookie.Value != "" {
-		sessionsMu.Lock()
-		delete(sessions, cookie.Value)
-		sessionsMu.Unlock()
+		// 校验旧 Cookie 归属后再撤销，避免误删其他实例的旧 Cookie。
+		key := adminSessionKey(cookie.Value)
+		valid := adminSessions.check(key, now, false)
+		adminSessions.revoke(key)
+		if valid && cookie.Name == legacyAdminSessionCookie {
+			setAdminSessionCookie(w, r, legacyAdminSessionCookie, "", now)
+		}
+		adminEvents.publish(adminSessionChanged)
 	}
-	http.SetCookie(w, &http.Cookie{Name: "session", Value: "", Path: "/", HttpOnly: true, MaxAge: -1})
+	clearOwnedLegacyAdminCookie(w, r, now)
+	setAdminSessionCookie(w, r, adminSessionCookieName(r), "", now)
 	http.Redirect(w, r, "/login", http.StatusFound)
+}
+
+// ======================== 管理面板实时事件 ========================
+
+type adminEventFlags uint8
+
+const (
+	adminRequestsChanged adminEventFlags = 1 << iota
+	adminStatsChanged
+	adminSessionChanged
+)
+
+type adminEventSubscriber struct {
+	wake    chan struct{}
+	pending adminEventFlags // 由 adminEventHub.mu 保护
+}
+
+type adminEventHub struct {
+	mu          sync.Mutex
+	subscribers map[*adminEventSubscriber]struct{}
+}
+
+var adminEvents = adminEventHub{subscribers: make(map[*adminEventSubscriber]struct{})}
+
+func (h *adminEventHub) subscribe() *adminEventSubscriber {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := &adminEventSubscriber{wake: make(chan struct{}, 1)}
+	h.subscribers[s] = struct{}{}
+	return s
+}
+
+func (h *adminEventHub) unsubscribe(s *adminEventSubscriber) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.subscribers, s)
+}
+
+func (h *adminEventHub) publish(flags adminEventFlags) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for s := range h.subscribers {
+		s.pending |= flags
+		select {
+		case s.wake <- struct{}{}:
+		default: // 客户端慢时合并变更，业务请求无需等待 SSE 写入。
+		}
+	}
+}
+
+func (h *adminEventHub) take(s *adminEventSubscriber) adminEventFlags {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	flags := s.pending
+	s.pending = 0
+	return flags
+}
+
+type activeRequest struct {
+	ID         int64  `json:"id"`
+	Alias      string `json:"alias"`
+	Model      string `json:"model"`
+	Upstream   string `json:"upstream"`
+	IP         string `json:"ip"`
+	ClientName string `json:"client_name,omitempty"`
+	Endpoint   string `json:"endpoint"`
+	Stream     bool   `json:"stream"`
+	StartedAt  int64  `json:"started_at"`
+	State      string `json:"state"`
+	RetryAt    int64  `json:"retry_at,omitempty"`
+}
+
+var (
+	activeRequestsMu sync.Mutex
+	activeRequests   = make(map[int64]activeRequest)
+)
+
+type activeRequestKey struct{}
+
+func trackActiveRequest(r *http.Request, id int64, alias, model, upstream string, stream bool) (*http.Request, func()) {
+	client, _ := clientKeyInfoFromContext(r.Context())
+	ip := clientIPFromContext(r.Context())
+	if host, _, err := net.SplitHostPort(ip); err == nil {
+		ip = host
+	}
+	// 来源头的解析沿用现有优先级，面板只展示合法 IP，避免将任意头文本带入事件。
+	if net.ParseIP(ip) == nil {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err == nil && net.ParseIP(host) != nil {
+			ip = host
+		} else {
+			ip = "-"
+		}
+	}
+	entry := activeRequest{
+		ID: id, Alias: strings.TrimSpace(alias), Model: model, Upstream: upstream,
+		IP: ip, ClientName: client.Name, Endpoint: r.URL.Path, Stream: stream,
+		StartedAt: time.Now().UnixMilli(), State: "preparing",
+	}
+	activeRequestsMu.Lock()
+	activeRequests[id] = entry
+	activeRequestsMu.Unlock()
+	adminEvents.publish(adminRequestsChanged)
+	return r.WithContext(context.WithValue(r.Context(), activeRequestKey{}, id)), func() {
+		activeRequestsMu.Lock()
+		delete(activeRequests, id)
+		activeRequestsMu.Unlock()
+		adminEvents.publish(adminRequestsChanged)
+	}
+}
+
+func updateActiveRequest(ctx context.Context, model, upstream, state string, wait time.Duration) {
+	id, ok := ctx.Value(activeRequestKey{}).(int64)
+	if !ok {
+		return
+	}
+	var retryAt int64
+	if wait > 0 {
+		retryAt = time.Now().Add(wait).UnixMilli()
+	}
+	activeRequestsMu.Lock()
+	entry, ok := activeRequests[id]
+	changed := ok && (entry.Model != model || entry.Upstream != upstream || entry.State != state || entry.RetryAt != retryAt)
+	if changed {
+		entry.Model, entry.Upstream, entry.State, entry.RetryAt = model, upstream, state, retryAt
+		activeRequests[id] = entry
+	}
+	activeRequestsMu.Unlock()
+	if changed {
+		adminEvents.publish(adminRequestsChanged)
+	}
+}
+
+func activeRequestsSnapshot() ([]byte, error) {
+	activeRequestsMu.Lock()
+	requests := make([]activeRequest, 0, len(activeRequests))
+	for _, entry := range activeRequests {
+		requests = append(requests, entry)
+	}
+	activeRequestsMu.Unlock()
+	sort.Slice(requests, func(i, j int) bool { return requests[i].ID > requests[j].ID })
+	return json.Marshal(map[string]any{"now": time.Now().UnixMilli(), "requests": requests})
 }
 
 // ======================== Token 统计 ========================
@@ -1214,17 +1802,17 @@ type DailyStats struct {
 }
 
 type TokenStatsData struct {
-	TotalRequests int64                  `json:"total_requests,omitempty"` // 旧版累计，不再更新
-	Models        map[string]*ModelStats `json:"models,omitempty"`         // 旧版累计，不再更新
-	Daily         *DailyStats            `json:"daily,omitempty"`
-	History       []DailyStats           `json:"history,omitempty"` // 最近 29 天（不含今日），新→旧排列
+	Today  *DailyStats  `json:"today,omitempty"`
+	Recent []DailyStats `json:"recent,omitempty"` // 最近 7 天（不含今日），新→旧排列
 }
 
+// maxRecentDays 最近 7 天统计保留的天数（不含今日）。
+const maxRecentDays = 7
+
 var (
-	tokenStats     = &TokenStatsData{Models: map[string]*ModelStats{}, Daily: nil}
+	tokenStats     = &TokenStatsData{Today: newDailyStats(getToday())}
 	tokenStatsMu   sync.Mutex
 	tokenStatsPath = "stats.json"
-	statsDate      string // 当前统计日期 YYYY-MM-DD
 )
 
 // ======================== 数据模型 ========================
@@ -1312,6 +1900,13 @@ type AppConfig struct {
 	ReasoningEffortMap map[string]string          `json:"reasoning_effort_map"`
 	Socks5Proxies      []Socks5Proxy              `json:"socks5_proxies,omitempty"`
 	Upstreams          map[string]*UpstreamConfig `json:"upstreams,omitempty"`
+	ClientKeys         []ClientKey                `json:"client_keys,omitempty"`
+}
+
+// ClientKey 是客户端访问 /v1/* 时使用的 API Key，Name 仅用于后台展示与日志标识。
+type ClientKey struct {
+	Name string `json:"name"`
+	Key  string `json:"key"`
 }
 
 type ModelAlias struct {
@@ -1434,18 +2029,31 @@ type ReasonEffort struct {
 
 // ======================== 配置管理 ========================
 
-func loadConfig(path string) AppConfig {
-	var cfg AppConfig
+// loadConfig 只读配置，解析失败时不返回部分解码的配置。
+func loadConfig(path string) (AppConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		normalizeConfig(&cfg)
-		return cfg
+		return AppConfig{}, err
 	}
+	var cfg *AppConfig
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		log.Printf("警告: 配置文件解析失败: %v", err)
+		return AppConfig{}, fmt.Errorf("配置文件解析失败: %w", err)
+	}
+	if cfg == nil {
+		return AppConfig{}, errors.New("配置文件必须是 JSON 对象，不能为 null")
+	}
+	normalizeConfig(cfg)
+	return *cfg, nil
+}
+
+// 仅启动时初始化缺失文件。独占创建，避免覆盖读取后由其他进程创建的文件。
+func loadOrCreateConfig(path string) (AppConfig, error) {
+	cfg, err := loadConfig(path)
+	if !errors.Is(err, os.ErrNotExist) {
+		return cfg, err
 	}
 	normalizeConfig(&cfg)
-	return cfg
+	return cfg, writeConfigFile(path, cfg, os.O_EXCL)
 }
 
 func normalizeConfig(cfg *AppConfig) {
@@ -1511,18 +2119,63 @@ func normalizeConfig(cfg *AppConfig) {
 		normalizedUpstreams[trimmedName] = copied
 	}
 	cfg.Upstreams = normalizedUpstreams
+	// 客户端密钥：去空白、按 Key 去重；缺名称的补默认名（后台保存时会先校验，不会走到这里）。
+	if cfg.ClientKeys != nil {
+		normalizedKeys := make([]ClientKey, 0, len(cfg.ClientKeys))
+		seenKeys := make(map[string]struct{}, len(cfg.ClientKeys))
+		for _, ck := range cfg.ClientKeys {
+			ck.Name = strings.TrimSpace(ck.Name)
+			ck.Key = strings.TrimSpace(ck.Key)
+			if ck.Key == "" {
+				continue
+			}
+			if _, dup := seenKeys[ck.Key]; dup {
+				continue
+			}
+			seenKeys[ck.Key] = struct{}{}
+			if ck.Name == "" {
+				ck.Name = "未命名"
+			}
+			normalizedKeys = append(normalizedKeys, ck)
+		}
+		cfg.ClientKeys = normalizedKeys
+	}
 	if len(cfg.Upstreams) == 0 {
 		return
 	}
 }
 
-func saveConfig(path string, cfg AppConfig) error {
-	normalizeConfig(&cfg)
+func writeConfigFile(path string, cfg AppConfig, extraFlags int) error {
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|extraFlags, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Close())
+}
+
+func saveAndApplyConfig(path string, cfg AppConfig) (bool, error) {
+	configFileMu.Lock()
+	defer configFileMu.Unlock()
+	if err := writeConfigFile(path, cfg, os.O_TRUNC); err != nil {
+		return false, err
+	}
+	return applyConfig(cfg), nil
+}
+
+func reloadConfig(path string) (upstreams, models int, err error) {
+	configFileMu.Lock()
+	defer configFileMu.Unlock()
+	cfg, err := loadConfig(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	applyConfig(cfg)
+	return len(cfg.Upstreams), countConfiguredModels(), nil
 }
 
 func applyConfig(cfg AppConfig) bool {
@@ -1534,6 +2187,11 @@ func applyConfig(cfg AppConfig) bool {
 
 	if cfg.ReasoningEffortMap != nil {
 		reasoningEffortMap = cfg.ReasoningEffortMap
+	}
+	if cfg.ClientKeys != nil {
+		clientKeys = cfg.ClientKeys
+	} else {
+		clientKeys = []ClientKey{}
 	}
 	upstreamsChanged := upstreamsConfigChanged(upstreamCfgs, cfg.Upstreams)
 	upstreamCfgs = make(map[string]*UpstreamConfig, len(cfg.Upstreams))
@@ -1552,6 +2210,8 @@ func applyConfig(cfg AppConfig) bool {
 	socks5Mu.Unlock()
 	clearSocks5ClientCache()
 
+	close(configChanged)
+	configChanged = make(chan struct{})
 	return upstreamsChanged
 }
 
@@ -1618,61 +2278,82 @@ func getToday() string {
 	return time.Now().Format("2006-01-02")
 }
 
-func checkAndResetDailyStats() {
+func newDailyStats(date string) *DailyStats {
+	return &DailyStats{Date: date, Models: map[string]*ModelStats{}}
+}
+
+// prependRecent 把某天统计放到 Recent 头部（同日期去重），并裁剪到最近 7 天。
+func prependRecent(recent []DailyStats, day DailyStats, limit int) []DailyStats {
+	out := make([]DailyStats, 0, len(recent)+1)
+	out = append(out, day)
+	for _, d := range recent {
+		if d.Date == day.Date {
+			continue
+		}
+		out = append(out, d)
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func checkAndResetDailyStats() bool {
 	today := getToday()
 	tokenStatsMu.Lock()
 	defer tokenStatsMu.Unlock()
-	if statsDate == "" {
-		statsDate = today
-		if tokenStats.Daily == nil || tokenStats.Daily.Date != today {
-			archiveDailyLocked()
-			tokenStats.Daily = &DailyStats{Date: today, Models: map[string]*ModelStats{}}
-		}
-		return
+	if tokenStats.Today == nil {
+		tokenStats.Today = newDailyStats(today)
+		return true
 	}
-	if statsDate != today {
-		log.Printf("[统计] 日期变更 %s -> %s，归档昨日统计并重置", statsDate, today)
-		archiveDailyLocked()
-		statsDate = today
-		tokenStats.Daily = &DailyStats{Date: today, Models: map[string]*ModelStats{}}
+	if tokenStats.Today.Date == today {
+		return false
 	}
-}
-
-// archiveDailyLocked 把当前 Daily 推入 History 并裁剪到 29 天。调用方必须持有 tokenStatsMu。
-func archiveDailyLocked() {
-	if tokenStats.Daily != nil && tokenStats.Daily.Date != "" && tokenStats.Daily.TotalRequests > 0 {
-		tokenStats.History = append([]DailyStats{*tokenStats.Daily}, tokenStats.History...)
-		if len(tokenStats.History) > 29 {
-			tokenStats.History = tokenStats.History[:29]
-		}
+	old := tokenStats.Today
+	oldDate := old.Date
+	if oldDate != "" && old.TotalRequests > 0 {
+		tokenStats.Recent = prependRecent(tokenStats.Recent, *old, maxRecentDays)
 	}
+	log.Printf("[统计] 日期变更 %s -> %s，归档昨日统计并重置", oldDate, today)
+	tokenStats.Today = newDailyStats(today)
+	return true
 }
 
 func loadTokenStats() {
+	reset := func() {
+		tokenStatsMu.Lock()
+		tokenStats = &TokenStatsData{Today: newDailyStats(getToday())}
+		tokenStatsMu.Unlock()
+	}
 	data, err := os.ReadFile(tokenStatsPath)
 	if err != nil {
-		checkAndResetDailyStats()
+		reset()
 		return
 	}
 	var st TokenStatsData
 	if err := json.Unmarshal(data, &st); err != nil {
-		checkAndResetDailyStats()
+		reset()
 		return
 	}
+	if st.Today == nil {
+		st.Today = newDailyStats(getToday())
+	}
+	if st.Today.Models == nil {
+		st.Today.Models = map[string]*ModelStats{}
+	}
+	if len(st.Recent) > maxRecentDays {
+		st.Recent = st.Recent[:maxRecentDays]
+	}
+	for i := range st.Recent {
+		if st.Recent[i].Models == nil {
+			st.Recent[i].Models = map[string]*ModelStats{}
+		}
+	}
 	tokenStatsMu.Lock()
-	if st.Models == nil {
-		st.Models = map[string]*ModelStats{}
-	}
-	today := getToday()
-	if st.Daily != nil && st.Daily.Date != today {
-		log.Printf("[统计] 每日统计日期 %s 已过期，重置", st.Daily.Date)
-		st.Daily = &DailyStats{Date: today, Models: map[string]*ModelStats{}}
-	} else if st.Daily == nil {
-		st.Daily = &DailyStats{Date: today, Models: map[string]*ModelStats{}}
-	}
-	statsDate = today
 	tokenStats = &st
 	tokenStatsMu.Unlock()
+	// 如果 stats.json 里的今日已是旧日期，归档进 Recent 并重置今日
+	checkAndResetDailyStats()
 }
 
 // statsSaveSignal 用于把多次落盘请求合并成一次写入：
@@ -1722,20 +2403,21 @@ func saveTokenStats() {
 func recordTokenUsage(model string, promptTokens, completionTokens, totalTokens int64) {
 	checkAndResetDailyStats()
 	tokenStatsMu.Lock()
-	if tokenStats.Daily == nil {
-		tokenStats.Daily = &DailyStats{Date: getToday(), Models: map[string]*ModelStats{}}
+	if tokenStats.Today == nil {
+		tokenStats.Today = newDailyStats(getToday())
 	}
-	tokenStats.Daily.TotalRequests++
-	dms, ok := tokenStats.Daily.Models[model]
+	tokenStats.Today.TotalRequests++
+	dms, ok := tokenStats.Today.Models[model]
 	if !ok {
 		dms = &ModelStats{}
-		tokenStats.Daily.Models[model] = dms
+		tokenStats.Today.Models[model] = dms
 	}
 	dms.RequestCount++
 	dms.PromptTokens += promptTokens
 	dms.CompletionTokens += completionTokens
 	dms.TotalTokens += totalTokens
 	tokenStatsMu.Unlock()
+	adminEvents.publish(adminStatsChanged)
 	scheduleSaveTokenStats()
 }
 
@@ -3809,7 +4491,14 @@ func retryTargetChanged(oldName string, oldUpstream *UpstreamConfig, t retryTarg
 	if t.UpstreamName != oldName || oldUpstream == nil || t.Upstream == nil {
 		return true
 	}
-	return t.Upstream.APIKey != oldUpstream.APIKey || t.Upstream.KeyMode != oldUpstream.KeyMode
+	return t.Upstream.BaseURL != oldUpstream.BaseURL || t.Upstream.APIKey != oldUpstream.APIKey || t.Upstream.KeyMode != oldUpstream.KeyMode
+}
+
+func upstreamKeyChoiceError(status int) ([]byte, error) {
+	if status == http.StatusUnauthorized {
+		return upstreamKeysErrorBody(status, "all upstream api keys were rejected with 401; check the configured api_key values"), errors.New("upstream error: all api keys rejected (401)")
+	}
+	return upstreamKeysErrorBody(status, "all upstream api keys have insufficient balance or quota (402)"), errors.New("upstream error: insufficient balance or quota (402)")
 }
 
 // callPreparedUpstreamE 与 callPreparedUpstream 相同，但允许调用方指定端点选择函数，
@@ -3840,11 +4529,11 @@ func callPreparedUpstreamEFR(ctx context.Context, preparedBody []byte, upstreamN
 		return nil, 500, nil, fmt.Errorf("upstream not configured")
 	}
 	if allUpstreamAPIKeysDisabled(upstreamName, upstream) {
-		log.Printf("[upstream unauthorized] api=%s upstream=%s model=%s all keys already rejected with 401", clientAPI, effectiveUpstreamName(upstreamName), modelID)
+		logWithClientKeyf(ctx, "[upstream unauthorized] api=%s upstream=%s model=%s all keys already rejected with 401", clientAPI, effectiveUpstreamName(upstreamName), modelID)
 		return upstreamKeysErrorBody(http.StatusUnauthorized, "all upstream api keys were rejected with 401; check the configured api_key values"), http.StatusUnauthorized, nil, fmt.Errorf("upstream error: all api keys rejected (401)")
 	}
 
-	apiKey, apiKeyIndex, apiKeys := selectUpstreamAPIKey(upstreamName, upstream)
+	apiKey, apiKeyIndex, apiKeys := selectModelAPIKey(upstreamName, modelID, upstream)
 	// 本轮请求内已返回过 402 的 Key，用于避免对同一把 Key 反复重试。
 	triedPaymentKeys := map[string]struct{}{}
 	retryDelay := 1 * time.Second
@@ -3861,34 +4550,36 @@ func callPreparedUpstreamEFR(ctx context.Context, preparedBody []byte, upstreamN
 			return false, false, err
 		}
 		upstreamChanged = retryTargetChanged(upstreamName, upstream, t)
-		targetChanged = upstreamChanged || t.ModelID != modelID || t.ProxyAddr != proxyAddr
+		modelChanged := t.ModelID != modelID
+		targetChanged = upstreamChanged || modelChanged || t.ProxyAddr != proxyAddr
 		upstreamName, upstream, modelID, proxyAddr = t.UpstreamName, t.Upstream, t.ModelID, t.ProxyAddr
 		if len(t.Body) > 0 {
 			preparedBody = t.Body
 		}
 		refreshedContentType = t.ContentType
 		proxyLabel = modelProxyLabel(proxyAddr)
-		if upstreamChanged {
+		if upstreamChanged || modelChanged {
 			triedPaymentKeys = map[string]struct{}{}
-			apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
+			apiKey, apiKeyIndex, apiKeys = selectModelAPIKey(upstreamName, modelID, upstream)
 		}
 		if targetChanged {
-			log.Printf("[upstream retry refreshed] api=%s ip=%s upstream=%s model=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
+			logWithClientKeyf(ctx, "[upstream retry refreshed] api=%s ip=%s upstream=%s model=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
 		}
 		return upstreamChanged, targetChanged, nil
 	}
 	abortOnRefreshErr := func(rerr error) ([]byte, int, http.Header, error) {
-		log.Printf("[upstream retry abort] api=%s ip=%s upstream=%s model=%s reason=%v", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, rerr)
+		logWithClientKeyf(ctx, "[upstream retry abort] api=%s ip=%s upstream=%s model=%s reason=%v", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, rerr)
 		abortBody, abortStatus := retryAbortResponse(clientAPI, rerr)
 		return abortBody, abortStatus, nil, rerr
 	}
 	for {
 		select {
 		case <-ctx.Done():
-			log.Printf("[client disconnect] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel)
+			logWithClientKeyf(ctx, "[client disconnect] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel)
 			return nil, 0, nil, ctx.Err()
 		default:
 		}
+		changed := configChangeSignal()
 		if refresh != nil && !firstAttempt && !skipRefresh {
 			if _, _, rerr := applyRefresh(); rerr != nil {
 				return abortOnRefreshErr(rerr)
@@ -3897,10 +4588,28 @@ func callPreparedUpstreamEFR(ctx context.Context, preparedBody []byte, upstreamN
 		skipRefresh = false
 		firstAttempt = false
 		if pendingWait > 0 {
+			updateActiveRequest(ctx, modelID, upstreamName, "retry_wait", pendingWait)
 			if err := waitForRetry(ctx, pendingWait); err != nil {
 				return nil, 0, nil, err
 			}
 			pendingWait = 0
+		}
+		scope := rateLimitScope(upstreamName, modelID, upstream)
+		choice := scope.readyUpstreamKey(upstream, apiKey, triedPaymentKeys)
+		if choice.blocked != 0 {
+			body, err := upstreamKeyChoiceError(choice.blocked)
+			return body, choice.blocked, nil, err
+		}
+		apiKey, apiKeyIndex, apiKeys = choice.key, choice.index, choice.keys
+		if choice.wait > 0 {
+			updateActiveRequest(ctx, modelID, upstreamName, "rate_limited", choice.wait)
+			if err := waitForKeyCooldown(ctx, choice.wait, changed); err != nil {
+				return nil, 0, nil, err
+			}
+			continue // 再检查配置和冷却截止时间，期间其他请求可能延长了冷却。
+		}
+		if upstreamKeyMode(upstream) == KeyModeFailover && apiKey != "" {
+			setStickyUpstreamKey(upstreamName, modelID, apiKey)
 		}
 		// body: 每轮重试重建（fixture 可能依赖当前 upstream）
 		reqBody := preparedBody
@@ -3931,17 +4640,18 @@ func callPreparedUpstreamEFR(ctx context.Context, preparedBody []byte, upstreamN
 			// Refresh upstream config on build error too
 			newUpstreamName, newUpstream := resolveUpstream(upstreamName)
 			if newUpstream == nil || newUpstream.BaseURL == "" {
-				log.Printf("[upstream retry abort] api=%s ip=%s upstream=%s no longer available, giving up", clientAPI, ip, upstreamName)
+				logWithClientKeyf(ctx, "[upstream retry abort] api=%s ip=%s upstream=%s no longer available, giving up", clientAPI, ip, upstreamName)
 				return nil, 500, nil, fmt.Errorf("upstream %q no longer available", upstreamName)
 			}
 			upstreamName, upstream = newUpstreamName, newUpstream
-			apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
+			apiKey, apiKeyIndex, apiKeys = selectModelAPIKey(upstreamName, modelID, upstream)
 			retryDelay = 1 * time.Second
 			continue
 		}
 		var c *http.Client
 		c, proxyLabel = getModelHTTPClient(proxyAddr, false)
-		log.Printf("[upstream request] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel)
+		logWithClientKeyf(ctx, "[upstream request] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel)
+		updateActiveRequest(ctx, modelID, upstreamName, "awaiting_upstream", 0)
 		startTTFB := time.Now()
 		// 绑定客户端 ctx：客户端断开/取消时 Go transport 会立即关闭上游连接。
 		// 不绑定的话流式请求（streamHTTPClient.Timeout=0）会永久挂住，
@@ -3960,17 +4670,23 @@ func callPreparedUpstreamEFR(ctx context.Context, preparedBody []byte, upstreamN
 			// Refresh upstream config on connection error too
 			newUpstreamName, newUpstream := resolveUpstream(upstreamName)
 			if newUpstream == nil || newUpstream.BaseURL == "" {
-				log.Printf("[upstream retry abort] api=%s ip=%s upstream=%s no longer available, giving up", clientAPI, ip, upstreamName)
+				logWithClientKeyf(ctx, "[upstream retry abort] api=%s ip=%s upstream=%s no longer available, giving up", clientAPI, ip, upstreamName)
 				return nil, 500, nil, fmt.Errorf("upstream %q no longer available", upstreamName)
 			}
 			upstreamName, upstream = newUpstreamName, newUpstream
-			apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
+			apiKey, apiKeyIndex, apiKeys = selectModelAPIKey(upstreamName, modelID, upstream)
 			retryDelay = 1 * time.Second
 			continue
 		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			apiKey, apiKeyIndex = scope.handle429(ctx, resp, choice, startTTFB, clientAPI, proxyLabel)
+			continue
+		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			scope.recordSuccess(apiKey, startTTFB)
 			ttfb := time.Since(startTTFB)
-			log.Printf("[ttfb] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s ttfb=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel, ttfb.Round(time.Millisecond))
+			logWithClientKeyf(ctx, "[ttfb] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s ttfb=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel, ttfb.Round(time.Millisecond))
+			updateActiveRequest(ctx, modelID, upstreamName, "receiving", 0)
 			b, readErr := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			if readErr != nil {
@@ -3992,10 +4708,10 @@ func callPreparedUpstreamEFR(ctx context.Context, preparedBody []byte, upstreamN
 			// 不把 401 暴露给下游；只有所有 Key 都被拒时才向下游返回 401。
 			markUpstreamAPIKeyDisabled(upstreamName, apiKey)
 			remaining := validUpstreamAPIKeys(upstreamName, upstream)
-			log.Printf("[upstream key disabled] api=%s ip=%s upstream=%s model=%s key=%s status=401 remaining=%d", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, maskAPIKey(apiKey), len(remaining))
+			logWithClientKeyf(ctx, "[upstream key disabled] api=%s ip=%s upstream=%s model=%s key=%s status=401 remaining=%d", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, maskAPIKey(apiKey), len(remaining))
 			if len(remaining) > 0 {
-				advanceStickyUpstreamKey(upstreamName, upstream, apiKey)
-				apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
+				advanceStickyUpstreamKey(upstreamName, modelID, upstream, apiKey)
+				apiKey, apiKeyIndex, apiKeys = selectModelAPIKey(upstreamName, modelID, upstream)
 				continue
 			}
 			if refresh != nil {
@@ -4008,20 +4724,20 @@ func callPreparedUpstreamEFR(ctx context.Context, preparedBody []byte, upstreamN
 					continue
 				}
 			}
-			log.Printf("[upstream unauthorized] api=%s ip=%s upstream=%s model=%s all keys rejected with 401, returning 401 downstream", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
+			logWithClientKeyf(ctx, "[upstream unauthorized] api=%s ip=%s upstream=%s model=%s all keys rejected with 401, returning 401 downstream", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
 			errBody = upstreamKeysErrorBody(resp.StatusCode, "all upstream api keys were rejected with 401; check the configured api_key values")
 			return errBody, resp.StatusCode, resp.Header.Clone(), fmt.Errorf("upstream error: all api keys rejected (401)")
 		}
 		if resp.StatusCode == http.StatusPaymentRequired {
-			// 402（余额 / 额度不足）按 429 的方式处理：不永久剔除 Key，
+			// 402（余额 / 额度不足）不永久剔除 Key，
 			// 只在本轮请求内换一把还没试过的 Key 立即重试。
 			// 与 429 的区别是不做无限等待——所有 Key 都 402 时直接返回下游，
 			// 否则客户端会一直挂到超时（余额不足不会在几十秒内自行恢复）。
 			triedPaymentKeys[apiKey] = struct{}{}
 			if nextKey, nextIdx, nextKeys, ok := nextUntriedUpstreamAPIKey(upstreamName, upstream, triedPaymentKeys); ok {
-				log.Printf("[upstream payment required] api=%s ip=%s upstream=%s model=%s key=%s status=402, trying next key", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, maskAPIKey(apiKey))
+				logWithClientKeyf(ctx, "[upstream payment required] api=%s ip=%s upstream=%s model=%s key=%s status=402, trying next key", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, maskAPIKey(apiKey))
 				apiKey, apiKeyIndex, apiKeys = nextKey, nextIdx, nextKeys
-				setStickyUpstreamKey(upstreamName, nextKey)
+				setStickyUpstreamKey(upstreamName, modelID, nextKey)
 				continue
 			}
 			if refresh != nil {
@@ -4034,17 +4750,17 @@ func callPreparedUpstreamEFR(ctx context.Context, preparedBody []byte, upstreamN
 					continue
 				}
 			}
-			log.Printf("[upstream payment required] api=%s ip=%s upstream=%s model=%s all keys returned 402, returning 402 downstream", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
+			logWithClientKeyf(ctx, "[upstream payment required] api=%s ip=%s upstream=%s model=%s all keys returned 402, returning 402 downstream", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
 			errBody = upstreamKeysErrorBody(resp.StatusCode, "all upstream api keys have insufficient balance or quota (402)")
 			return errBody, resp.StatusCode, resp.Header.Clone(), fmt.Errorf("upstream error: insufficient balance or quota (402)")
 		}
-		if shouldRetryUpstreamStatus(resp.StatusCode) {
-			log.Printf("[upstream retry] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s status=%d retry_after=%q body=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel, resp.StatusCode, resp.Header.Get("Retry-After"), string(errBody))
+		if shouldRetryUpstream5xx(resp.StatusCode) {
+			logWithClientKeyf(ctx, "[upstream retry] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s status=%d retry_after=%q body=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel, resp.StatusCode, resp.Header.Get("Retry-After"), string(errBody))
 			manyKeys := len(apiKeys) > 1
 			if manyKeys {
-				// 多 key：429/5xx 时立即切到下一把 key 轮询，不退避、不等待
+				// 多 key：5xx 时尝试下一把可用 Key
 				apiKey, apiKeyIndex = rotateUpstreamAPIKey(apiKeys, apiKeyIndex)
-				setStickyUpstreamKey(upstreamName, apiKey)
+				setStickyUpstreamKey(upstreamName, modelID, apiKey)
 			}
 			if refresh != nil {
 				if manyKeys {
@@ -4065,16 +4781,16 @@ func callPreparedUpstreamEFR(ctx context.Context, preparedBody []byte, upstreamN
 			// Refresh upstream config: user may have re-mapped or deleted this upstream
 			newUpstreamName, newUpstream := resolveUpstream(upstreamName)
 			if newUpstream == nil || newUpstream.BaseURL == "" {
-				log.Printf("[upstream retry abort] api=%s ip=%s upstream=%s no longer available, giving up", clientAPI, ip, upstreamName)
+				logWithClientKeyf(ctx, "[upstream retry abort] api=%s ip=%s upstream=%s no longer available, giving up", clientAPI, ip, upstreamName)
 				return errBody, resp.StatusCode, resp.Header.Clone(), fmt.Errorf("upstream %q no longer available", upstreamName)
 			}
 			upstreamName, upstream = newUpstreamName, newUpstream
 			if manyKeys {
-				// 多 key：沿用 rotate 选定的 key，不重新按游标选（保留 429 切 key 的意图）
+				// 多 key：沿用 rotate 选定的 Key，不重新按游标选
 				apiKeys = validUpstreamAPIKeys(upstreamName, upstream)
 			} else {
 				// 单 key：按指数退避，下一轮用更长的退避等待
-				apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
+				apiKey, apiKeyIndex, apiKeys = selectModelAPIKey(upstreamName, modelID, upstream)
 				retryDelay = nextRetryDelay(retryDelay)
 			}
 			if manyKeys {
@@ -4265,14 +4981,14 @@ func callPreparedUpstreamStreamR(ctx context.Context, preparedBody []byte, upstr
 		return nil, 500, nil, fmt.Errorf("upstream not configured")
 	}
 	if allUpstreamAPIKeysDisabled(upstreamName, upstream) {
-		log.Printf("[upstream unauthorized] api=%s upstream=%s model=%s all keys already rejected with 401", clientAPI, effectiveUpstreamName(upstreamName), modelID)
+		logWithClientKeyf(ctx, "[upstream unauthorized] api=%s upstream=%s model=%s all keys already rejected with 401", clientAPI, effectiveUpstreamName(upstreamName), modelID)
 		return io.NopCloser(bytes.NewReader(upstreamKeysErrorBody(http.StatusUnauthorized, "all upstream api keys were rejected with 401; check the configured api_key values"))), http.StatusUnauthorized, nil, fmt.Errorf("upstream error: all api keys rejected (401)")
 	}
 	if epFn == nil {
 		epFn = getUpstreamEndpoint
 	}
 
-	apiKey, apiKeyIndex, apiKeys := selectUpstreamAPIKey(upstreamName, upstream)
+	apiKey, apiKeyIndex, apiKeys := selectModelAPIKey(upstreamName, modelID, upstream)
 	// 本轮请求内已返回过 402 的 Key，用于避免对同一把 Key 反复重试。
 	triedPaymentKeys := map[string]struct{}{}
 	// 空流 / 首字超时的剩余重试次数（只在还没向客户端写任何内容时消耗）。
@@ -4289,33 +5005,35 @@ func callPreparedUpstreamStreamR(ctx context.Context, preparedBody []byte, upstr
 			return false, false, err
 		}
 		upstreamChanged = retryTargetChanged(upstreamName, upstream, t)
-		targetChanged = upstreamChanged || t.ModelID != modelID || t.ProxyAddr != proxyAddr
+		modelChanged := t.ModelID != modelID
+		targetChanged = upstreamChanged || modelChanged || t.ProxyAddr != proxyAddr
 		upstreamName, upstream, modelID, proxyAddr = t.UpstreamName, t.Upstream, t.ModelID, t.ProxyAddr
 		if len(t.Body) > 0 {
 			preparedBody = t.Body
 		}
 		proxyLabel = modelProxyLabel(proxyAddr)
-		if upstreamChanged {
+		if upstreamChanged || modelChanged {
 			triedPaymentKeys = map[string]struct{}{}
-			apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
+			apiKey, apiKeyIndex, apiKeys = selectModelAPIKey(upstreamName, modelID, upstream)
 		}
 		if targetChanged {
-			log.Printf("[upstream retry refreshed] api=%s ip=%s upstream=%s model=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
+			logWithClientKeyf(ctx, "[upstream retry refreshed] api=%s ip=%s upstream=%s model=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
 		}
 		return upstreamChanged, targetChanged, nil
 	}
 	abortOnRefreshErr := func(rerr error) (io.ReadCloser, int, http.Header, error) {
-		log.Printf("[upstream retry abort] api=%s ip=%s upstream=%s model=%s reason=%v", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, rerr)
+		logWithClientKeyf(ctx, "[upstream retry abort] api=%s ip=%s upstream=%s model=%s reason=%v", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, rerr)
 		abortBody, abortStatus := retryAbortResponse(clientAPI, rerr)
 		return io.NopCloser(bytes.NewReader(abortBody)), abortStatus, nil, rerr
 	}
 	for {
 		select {
 		case <-ctx.Done():
-			log.Printf("[client disconnect] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel)
+			logWithClientKeyf(ctx, "[client disconnect] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel)
 			return nil, 0, nil, ctx.Err()
 		default:
 		}
+		changed := configChangeSignal()
 		if refresh != nil && !firstAttempt && !skipRefresh {
 			if _, _, rerr := applyRefresh(); rerr != nil {
 				return abortOnRefreshErr(rerr)
@@ -4324,10 +5042,28 @@ func callPreparedUpstreamStreamR(ctx context.Context, preparedBody []byte, upstr
 		skipRefresh = false
 		firstAttempt = false
 		if pendingWait > 0 {
+			updateActiveRequest(ctx, modelID, upstreamName, "retry_wait", pendingWait)
 			if err := waitForRetry(ctx, pendingWait); err != nil {
 				return nil, 0, nil, err
 			}
 			pendingWait = 0
+		}
+		scope := rateLimitScope(upstreamName, modelID, upstream)
+		choice := scope.readyUpstreamKey(upstream, apiKey, triedPaymentKeys)
+		if choice.blocked != 0 {
+			body, err := upstreamKeyChoiceError(choice.blocked)
+			return io.NopCloser(bytes.NewReader(body)), choice.blocked, nil, err
+		}
+		apiKey, apiKeyIndex, apiKeys = choice.key, choice.index, choice.keys
+		if choice.wait > 0 {
+			updateActiveRequest(ctx, modelID, upstreamName, "rate_limited", choice.wait)
+			if err := waitForKeyCooldown(ctx, choice.wait, changed); err != nil {
+				return nil, 0, nil, err
+			}
+			continue // 再检查配置和冷却截止时间，期间其他请求可能延长了冷却。
+		}
+		if upstreamKeyMode(upstream) == KeyModeFailover && apiKey != "" {
+			setStickyUpstreamKey(upstreamName, modelID, apiKey)
 		}
 		up, err := buildUpstreamRequest(epFn(upstream), apiKey, preparedBody, upstream, clientHeaders)
 		if err != nil {
@@ -4342,17 +5078,18 @@ func callPreparedUpstreamStreamR(ctx context.Context, preparedBody []byte, upstr
 			// Refresh upstream config on build error too
 			newUpstreamName, newUpstream := resolveUpstream(upstreamName)
 			if newUpstream == nil || newUpstream.BaseURL == "" {
-				log.Printf("[upstream retry abort] api=%s ip=%s upstream=%s no longer available, giving up", clientAPI, ip, upstreamName)
+				logWithClientKeyf(ctx, "[upstream retry abort] api=%s ip=%s upstream=%s no longer available, giving up", clientAPI, ip, upstreamName)
 				return nil, 500, nil, fmt.Errorf("upstream %q no longer available", upstreamName)
 			}
 			upstreamName, upstream = newUpstreamName, newUpstream
-			apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
+			apiKey, apiKeyIndex, apiKeys = selectModelAPIKey(upstreamName, modelID, upstream)
 			retryDelay = 1 * time.Second
 			continue
 		}
 		var c *http.Client
 		c, proxyLabel = getModelHTTPClient(proxyAddr, true)
-		log.Printf("[upstream request] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel)
+		logWithClientKeyf(ctx, "[upstream request] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel)
+		updateActiveRequest(ctx, modelID, upstreamName, "awaiting_upstream", 0)
 		startTTFB := time.Now()
 		// 绑定客户端 ctx：客户端断开/取消时 Go transport 会立即关闭上游连接。
 		// 不绑定的话流式请求（streamHTTPClient.Timeout=0）会永久挂住，
@@ -4371,15 +5108,20 @@ func callPreparedUpstreamStreamR(ctx context.Context, preparedBody []byte, upstr
 			// Refresh upstream config on connection error too
 			newUpstreamName, newUpstream := resolveUpstream(upstreamName)
 			if newUpstream == nil || newUpstream.BaseURL == "" {
-				log.Printf("[upstream retry abort] api=%s ip=%s upstream=%s no longer available, giving up", clientAPI, ip, upstreamName)
+				logWithClientKeyf(ctx, "[upstream retry abort] api=%s ip=%s upstream=%s no longer available, giving up", clientAPI, ip, upstreamName)
 				return nil, 500, nil, fmt.Errorf("upstream %q no longer available", upstreamName)
 			}
 			upstreamName, upstream = newUpstreamName, newUpstream
-			apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
+			apiKey, apiKeyIndex, apiKeys = selectModelAPIKey(upstreamName, modelID, upstream)
 			retryDelay = 1 * time.Second
 			continue
 		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			apiKey, apiKeyIndex = scope.handle429(ctx, resp, choice, startTTFB, clientAPI, proxyLabel)
+			continue
+		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			scope.recordSuccess(apiKey, startTTFB)
 			wrappedBody := &ttfbReadCloser{
 				inner:      resp.Body,
 				start:      startTTFB,
@@ -4389,22 +5131,24 @@ func callPreparedUpstreamStreamR(ctx context.Context, preparedBody []byte, upstr
 				keySlot:    formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)),
 				proxyLabel: proxyLabel,
 				ip:         ip,
+				clientKey:  clientKeyLogLabel(ctx),
 			}
 			// 先读到第一个有效 data 行再交给下游：识别空流 / 非 SSE 错误体 / 首字超时。
 			streamBody, probe := prefetchStreamStart(wrappedBody)
 			if probe.hasData {
+				updateActiveRequest(ctx, modelID, upstreamName, "streaming", 0)
 				return streamBody, resp.StatusCode, resp.Header, nil
 			}
 			streamBody.Close()
 			if len(probe.errBody) > 0 {
-				log.Printf("[upstream non-sse body] api=%s ip=%s upstream=%s model=%s key=%s status=%d body=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), resp.StatusCode, truncatePreview(string(probe.errBody), 300))
+				logWithClientKeyf(ctx, "[upstream non-sse body] api=%s ip=%s upstream=%s model=%s key=%s status=%d body=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), resp.StatusCode, truncatePreview(string(probe.errBody), 300))
 				return io.NopCloser(bytes.NewReader(probe.errBody)), http.StatusBadGateway, resp.Header.Clone(), fmt.Errorf("upstream returned non-SSE body")
 			}
 			reason := "closed without any data"
 			if probe.timedOut {
 				reason = fmt.Sprintf("no first byte within %s", firstByteTimeout)
 			}
-			log.Printf("[upstream empty stream] api=%s ip=%s upstream=%s model=%s key=%s reason=%s retries_left=%d", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), reason, emptyStreamRetriesLeft)
+			logWithClientKeyf(ctx, "[upstream empty stream] api=%s ip=%s upstream=%s model=%s key=%s reason=%s retries_left=%d", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), reason, emptyStreamRetriesLeft)
 			if emptyStreamRetriesLeft > 0 {
 				emptyStreamRetriesLeft--
 				continue
@@ -4418,10 +5162,10 @@ func callPreparedUpstreamStreamR(ctx context.Context, preparedBody []byte, upstr
 			// 不把 401 暴露给下游；只有所有 Key 都被拒时才向下游返回 401。
 			markUpstreamAPIKeyDisabled(upstreamName, apiKey)
 			remaining := validUpstreamAPIKeys(upstreamName, upstream)
-			log.Printf("[upstream key disabled] api=%s ip=%s upstream=%s model=%s key=%s status=401 remaining=%d", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, maskAPIKey(apiKey), len(remaining))
+			logWithClientKeyf(ctx, "[upstream key disabled] api=%s ip=%s upstream=%s model=%s key=%s status=401 remaining=%d", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, maskAPIKey(apiKey), len(remaining))
 			if len(remaining) > 0 {
-				advanceStickyUpstreamKey(upstreamName, upstream, apiKey)
-				apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
+				advanceStickyUpstreamKey(upstreamName, modelID, upstream, apiKey)
+				apiKey, apiKeyIndex, apiKeys = selectModelAPIKey(upstreamName, modelID, upstream)
 				continue
 			}
 			if refresh != nil {
@@ -4434,20 +5178,20 @@ func callPreparedUpstreamStreamR(ctx context.Context, preparedBody []byte, upstr
 					continue
 				}
 			}
-			log.Printf("[upstream unauthorized] api=%s ip=%s upstream=%s model=%s all keys rejected with 401, returning 401 downstream", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
+			logWithClientKeyf(ctx, "[upstream unauthorized] api=%s ip=%s upstream=%s model=%s all keys rejected with 401, returning 401 downstream", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
 			errBody = upstreamKeysErrorBody(resp.StatusCode, "all upstream api keys were rejected with 401; check the configured api_key values")
 			return io.NopCloser(bytes.NewReader(errBody)), resp.StatusCode, resp.Header.Clone(), fmt.Errorf("upstream error: all api keys rejected (401)")
 		}
 		if resp.StatusCode == http.StatusPaymentRequired {
-			// 402（余额 / 额度不足）按 429 的方式处理：不永久剔除 Key，
+			// 402（余额 / 额度不足）不永久剔除 Key，
 			// 只在本轮请求内换一把还没试过的 Key 立即重试。
 			// 与 429 的区别是不做无限等待——所有 Key 都 402 时直接返回下游，
 			// 否则客户端会一直挂到超时（余额不足不会在几十秒内自行恢复）。
 			triedPaymentKeys[apiKey] = struct{}{}
 			if nextKey, nextIdx, nextKeys, ok := nextUntriedUpstreamAPIKey(upstreamName, upstream, triedPaymentKeys); ok {
-				log.Printf("[upstream payment required] api=%s ip=%s upstream=%s model=%s key=%s status=402, trying next key", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, maskAPIKey(apiKey))
+				logWithClientKeyf(ctx, "[upstream payment required] api=%s ip=%s upstream=%s model=%s key=%s status=402, trying next key", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, maskAPIKey(apiKey))
 				apiKey, apiKeyIndex, apiKeys = nextKey, nextIdx, nextKeys
-				setStickyUpstreamKey(upstreamName, nextKey)
+				setStickyUpstreamKey(upstreamName, modelID, nextKey)
 				continue
 			}
 			if refresh != nil {
@@ -4460,17 +5204,17 @@ func callPreparedUpstreamStreamR(ctx context.Context, preparedBody []byte, upstr
 					continue
 				}
 			}
-			log.Printf("[upstream payment required] api=%s ip=%s upstream=%s model=%s all keys returned 402, returning 402 downstream", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
+			logWithClientKeyf(ctx, "[upstream payment required] api=%s ip=%s upstream=%s model=%s all keys returned 402, returning 402 downstream", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID)
 			errBody = upstreamKeysErrorBody(resp.StatusCode, "all upstream api keys have insufficient balance or quota (402)")
 			return io.NopCloser(bytes.NewReader(errBody)), resp.StatusCode, resp.Header.Clone(), fmt.Errorf("upstream error: insufficient balance or quota (402)")
 		}
-		if shouldRetryUpstreamStatus(resp.StatusCode) {
-			log.Printf("[upstream retry] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s status=%d retry_after=%q body=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel, resp.StatusCode, resp.Header.Get("Retry-After"), string(errBody))
+		if shouldRetryUpstream5xx(resp.StatusCode) {
+			logWithClientKeyf(ctx, "[upstream retry] api=%s ip=%s upstream=%s model=%s key=%s proxy=%s status=%d retry_after=%q body=%s", clientAPI, ip, effectiveUpstreamName(upstreamName), modelID, formatUpstreamAPIKeySlot(apiKeyIndex, len(apiKeys)), proxyLabel, resp.StatusCode, resp.Header.Get("Retry-After"), string(errBody))
 			manyKeys := len(apiKeys) > 1
 			if manyKeys {
-				// 多 key：429/5xx 时立即切到下一把 key 轮询，不退避、不等待
+				// 多 key：5xx 时尝试下一把可用 Key
 				apiKey, apiKeyIndex = rotateUpstreamAPIKey(apiKeys, apiKeyIndex)
-				setStickyUpstreamKey(upstreamName, apiKey)
+				setStickyUpstreamKey(upstreamName, modelID, apiKey)
 			}
 			if refresh != nil {
 				if manyKeys {
@@ -4491,16 +5235,16 @@ func callPreparedUpstreamStreamR(ctx context.Context, preparedBody []byte, upstr
 			// Refresh upstream config: user may have re-mapped or deleted this upstream
 			newUpstreamName, newUpstream := resolveUpstream(upstreamName)
 			if newUpstream == nil || newUpstream.BaseURL == "" {
-				log.Printf("[upstream retry abort] api=%s ip=%s upstream=%s no longer available, giving up", clientAPI, ip, upstreamName)
+				logWithClientKeyf(ctx, "[upstream retry abort] api=%s ip=%s upstream=%s no longer available, giving up", clientAPI, ip, upstreamName)
 				return io.NopCloser(bytes.NewReader(errBody)), resp.StatusCode, resp.Header.Clone(), fmt.Errorf("upstream %q no longer available", upstreamName)
 			}
 			upstreamName, upstream = newUpstreamName, newUpstream
 			if manyKeys {
-				// 多 key：沿用 rotate 选定的 key，不重新按游标选（保留 429 切 key 的意图）
+				// 多 key：沿用 rotate 选定的 Key，不重新按游标选
 				apiKeys = validUpstreamAPIKeys(upstreamName, upstream)
 			} else {
 				// 单 key：按指数退避，下一轮用更长的退避等待
-				apiKey, apiKeyIndex, apiKeys = selectUpstreamAPIKey(upstreamName, upstream)
+				apiKey, apiKeyIndex, apiKeys = selectModelAPIKey(upstreamName, modelID, upstream)
 				retryDelay = nextRetryDelay(retryDelay)
 			}
 			if manyKeys {
@@ -5229,7 +5973,7 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 
 	cnt := requestCount.Add(1)
 	if debugMode {
-		log.Printf("[request #%d] POST /v1/chat/completions ip=%s\n%s", cnt, ip, string(body))
+		logWithClientKeyf(r.Context(), "[request #%d] POST /v1/chat/completions ip=%s\n%s", cnt, ip, string(body))
 	}
 
 	var req OpenAIRequest
@@ -5248,6 +5992,9 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"model is required"}`, http.StatusBadRequest)
 		return
 	}
+
+	r, finish := trackActiveRequest(r, cnt, clientModel, resolvedModel, upstreamName, req.Stream)
+	defer finish()
 
 	req.Messages = fixToolCallGaps(req.Messages)
 	var toolArgsErr error
@@ -5420,7 +6167,7 @@ func imagesGenerationsHandler(w http.ResponseWriter, r *http.Request) {
 
 	cnt := requestCount.Add(1)
 	if debugMode {
-		log.Printf("[request #%d] POST /v1/images/generations ip=%s\n%s", cnt, ip, string(body))
+		logWithClientKeyf(r.Context(), "[request #%d] POST /v1/images/generations ip=%s\n%s", cnt, ip, string(body))
 	}
 
 	var req struct {
@@ -5450,6 +6197,9 @@ func imagesGenerationsHandler(w http.ResponseWriter, r *http.Request) {
 		}})
 		return
 	}
+	r, finish := trackActiveRequest(r, cnt, clientModel, resolvedModel, upstreamName, false)
+	defer finish()
+
 	refresh := func() (retryTarget, error) {
 		target, alias, upName, up, ok := resolveAliasForRetry(clientModel)
 		if !ok {
@@ -5523,7 +6273,7 @@ func imagesEditsHandler(w http.ResponseWriter, r *http.Request) {
 
 	cnt := requestCount.Add(1)
 	if debugMode {
-		log.Printf("[request #%d] POST /v1/images/edits ip=%s (multipart, %d bytes, ct=%s)", cnt, ip, len(body), contentType)
+		logWithClientKeyf(r.Context(), "[request #%d] POST /v1/images/edits ip=%s (multipart, %d bytes, ct=%s)", cnt, ip, len(body), contentType)
 	}
 
 	// 从 multipart 中取 model 字段用于别名路由；body 后续整体交给转发层改写
@@ -5572,6 +6322,9 @@ func imagesEditsHandler(w http.ResponseWriter, r *http.Request) {
 		}})
 		return
 	}
+	r, finish := trackActiveRequest(r, cnt, clientModel, resolvedModel, upstreamName, false)
+	defer finish()
+
 	refresh := func() (retryTarget, error) {
 		target, alias, upName, up, ok := resolveAliasForRetry(clientModel)
 		if !ok {
@@ -6090,7 +6843,7 @@ func anthropicMessagesHandler(w http.ResponseWriter, r *http.Request) {
 
 	cnt := requestCount.Add(1)
 	if debugMode {
-		log.Printf("[request #%d] POST /v1/messages ip=%s\n%s", cnt, ip, string(body))
+		logWithClientKeyf(r.Context(), "[request #%d] POST /v1/messages ip=%s\n%s", cnt, ip, string(body))
 	}
 
 	var anthropicReq AnthropicRequest
@@ -6107,6 +6860,9 @@ func anthropicMessagesHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	anthropicReq.Model = resolvedModel
+
+	r, finish := trackActiveRequest(r, cnt, clientModel, resolvedModel, upstreamName, anthropicReq.Stream)
+	defer finish()
 
 	// 按需把 Anthropic 请求转换为 Chat 中间格式（仅当上游不是 Anthropic 时使用）。
 	var chatBodyOnce sync.Once
@@ -6263,7 +7019,7 @@ func anthropicMessagesHandler(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		if debugMode {
-			log.Printf("[client response] (Anthropic passthrough) ip=%s\n%s", ip, string(respBody))
+			logWithClientKeyf(r.Context(), "[client response] (Anthropic passthrough) ip=%s\n%s", ip, string(respBody))
 		}
 		w.Write(respBody)
 		return
@@ -6292,7 +7048,7 @@ func anthropicMessagesHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	if debugMode {
-		log.Printf("[client response] ip=%s\n%s", ip, string(anthropicRespBody))
+		logWithClientKeyf(r.Context(), "[client response] ip=%s\n%s", ip, string(anthropicRespBody))
 	}
 	w.Write(anthropicRespBody)
 }
@@ -7804,7 +8560,7 @@ func responsesHandler(w http.ResponseWriter, r *http.Request) {
 
 	cnt := requestCount.Add(1)
 	if debugMode {
-		log.Printf("[request #%d] POST /v1/responses ip=%s\n%s", cnt, ip, string(body))
+		logWithClientKeyf(r.Context(), "[request #%d] POST /v1/responses ip=%s\n%s", cnt, ip, string(body))
 	}
 
 	var respReq ResponsesAPIRequest
@@ -7824,6 +8580,9 @@ func responsesHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"model is required"}`, http.StatusBadRequest)
 		return
 	}
+
+	r, finish := trackActiveRequest(r, cnt, clientModel, resolvedModel, upstreamName, respReq.Stream)
+	defer finish()
 
 	// 按需把 Responses 请求转换为 Chat 中间格式（仅当上游不是 Responses 时使用）。
 	var chatOnce sync.Once
@@ -8017,7 +8776,7 @@ func responsesHandler(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		if debugMode {
-			log.Printf("[responses raw response]\n%s", string(respBody))
+			logWithClientKeyf(r.Context(), "[responses raw response]\n%s", string(respBody))
 		}
 		w.Write(respBody)
 		return
@@ -8042,7 +8801,7 @@ func responsesHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	if debugMode {
-		log.Printf("[responses response]\n%s", string(responsesBody))
+		logWithClientKeyf(r.Context(), "[responses response]\n%s", string(responsesBody))
 	}
 	w.Write(responsesBody)
 }
@@ -9174,12 +9933,23 @@ func reloadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 模型完全由用户在 custom_models 中配置，无需联网拉取。
+	upstreams, models, err := reloadConfig(configPath)
 	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		log.Printf("重载配置 %s 失败: %v", configPath, err)
+		msg := err.Error()
+		var fileErr *os.PathError
+		if errors.As(err, &fileErr) {
+			msg = "读取配置文件失败，请检查文件路径和权限"
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": msg})
+		return
+	}
 	json.NewEncoder(w).Encode(map[string]any{
 		"status":    "ok",
-		"upstreams": getConfiguredUpstreamCount(),
-		"models":    countConfiguredModels(),
+		"upstreams": upstreams,
+		"models":    models,
 	})
 }
 
@@ -9191,20 +9961,22 @@ func adminConfigHandler(w http.ResponseWriter, r *http.Request) {
 			ModelAlias:         modelAlias,
 			ReasoningEffortMap: reasoningEffortMap,
 			Upstreams:          map[string]*UpstreamConfig{},
+			ClientKeys:         append([]ClientKey{}, clientKeys...),
 		}
 		for name, upstream := range upstreamCfgs {
 			cfg.Upstreams[name] = cloneUpstreamConfig(upstream)
 		}
-		configMu.RUnlock()
 		socks5Mu.RLock()
 		cfg.Socks5Proxies = socks5Proxies
 		socks5Mu.RUnlock()
+		configMu.RUnlock()
 		w.Header().Set("Content-Type", "application/json")
 		resp := map[string]any{
 			"model_alias":          cfg.ModelAlias,
 			"reasoning_effort_map": cfg.ReasoningEffortMap,
 			"socks5_proxies":       cfg.Socks5Proxies,
 			"upstreams":            cfg.Upstreams,
+			"client_keys":          cfg.ClientKeys,
 		}
 		json.NewEncoder(w).Encode(resp)
 	case http.MethodPost:
@@ -9228,6 +10000,34 @@ func adminConfigHandler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			seenProxyRefs[ref] = i + 1
+		}
+		// 客户端密钥：名称和密钥都必填，且名称 / 密钥不能重复。
+		seenClientKeyValues := map[string]int{}
+		seenClientKeyNames := map[string]int{}
+		for i, ck := range cfg.ClientKeys {
+			name := strings.TrimSpace(ck.Name)
+			key := strings.TrimSpace(ck.Key)
+			if name == "" && key == "" {
+				continue
+			}
+			if name == "" {
+				writeJSONError(w, fmt.Sprintf("API 密钥第 %d 行未填写名称", i+1))
+				return
+			}
+			if key == "" {
+				writeJSONError(w, fmt.Sprintf("API 密钥第 %d 行未填写密钥", i+1))
+				return
+			}
+			if first, dup := seenClientKeyValues[key]; dup {
+				writeJSONError(w, fmt.Sprintf("API 密钥第 %d 行与第 %d 行的密钥重复", i+1, first))
+				return
+			}
+			seenClientKeyValues[key] = i + 1
+			if first, dup := seenClientKeyNames[name]; dup {
+				writeJSONError(w, fmt.Sprintf("API 密钥第 %d 行与第 %d 行的名称重复", i+1, first))
+				return
+			}
+			seenClientKeyNames[name] = i + 1
 		}
 		normalizeConfig(&cfg)
 		if empty := emptyCustomModelUpstreams(cfg.Upstreams); len(empty) > 0 {
@@ -9257,11 +10057,11 @@ func adminConfigHandler(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if err := saveConfig(configPath, cfg); err != nil {
+		upstreamsChanged, err := saveAndApplyConfig(configPath, cfg)
+		if err != nil {
 			http.Error(w, `{"error":"Failed to save config"}`, http.StatusInternalServerError)
 			return
 		}
-		upstreamsChanged := applyConfig(cfg)
 		if debugMode {
 			log.Printf("Config updated: aliases=%d, effort_map=%d, upstreams=%d, upstreams_changed=%v", len(cfg.ModelAlias), len(cfg.ReasoningEffortMap), len(cfg.Upstreams), upstreamsChanged)
 		}
@@ -9279,12 +10079,29 @@ func writeJSONError(w http.ResponseWriter, msg string) {
 	json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
+func adminStatsSnapshot() ([]byte, error) {
+	if checkAndResetDailyStats() {
+		adminEvents.publish(adminStatsChanged)
+	}
+	yesterdayDate := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	tokenStatsMu.Lock()
+	defer tokenStatsMu.Unlock()
+	var yesterday *DailyStats
+	if len(tokenStats.Recent) > 0 && tokenStats.Recent[0].Date == yesterdayDate {
+		yesterday = &tokenStats.Recent[0]
+	}
+	return json.Marshal(map[string]any{
+		"today":          tokenStats.Today,
+		"yesterday":      yesterday,
+		"yesterday_date": yesterdayDate,
+		"recent":         tokenStats.Recent,
+	})
+}
+
 func adminStatsHandler(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		tokenStatsMu.Lock()
-		data, err := json.Marshal(tokenStats)
-		tokenStatsMu.Unlock()
+		data, err := adminStatsSnapshot()
 		if err != nil {
 			http.Error(w, `{"error":"marshal error"}`, http.StatusInternalServerError)
 			return
@@ -9293,9 +10110,9 @@ func adminStatsHandler(w http.ResponseWriter, r *http.Request) {
 		w.Write(data)
 	case http.MethodDelete:
 		tokenStatsMu.Lock()
-		tokenStats = &TokenStatsData{Models: map[string]*ModelStats{}, Daily: &DailyStats{Date: getToday(), Models: map[string]*ModelStats{}}}
-		statsDate = getToday()
+		tokenStats = &TokenStatsData{Today: newDailyStats(getToday())}
 		tokenStatsMu.Unlock()
+		adminEvents.publish(adminStatsChanged)
 		saveTokenStats()
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
@@ -9304,9 +10121,113 @@ func adminStatsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func adminEventsHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !hasAdminSession(r) {
+		http.Redirect(w, r, "/login", http.StatusFound)
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	rc := http.NewResponseController(w)
+	write := func(frame string) error {
+		// 把写入截止时间限制在 SSE 连接上，避免慢订阅者长期占住资源。
+		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		defer rc.SetWriteDeadline(time.Time{}) // 空闲等待心跳期间不保留写入超时
+		_, err := io.WriteString(w, frame)
+		if err != nil {
+			return err
+		}
+		return rc.Flush()
+	}
+	send := func(event string, snapshot func() ([]byte, error)) error {
+		data, err := snapshot()
+		if err != nil {
+			return err
+		}
+		return write("event: " + event + "\ndata: " + string(data) + "\n\n")
+	}
+	sendChanges := func(flags adminEventFlags) error {
+		if flags&adminRequestsChanged != 0 {
+			if err := send("requests", activeRequestsSnapshot); err != nil {
+				return err
+			}
+		}
+		if flags&adminStatsChanged != 0 {
+			return send("stats", adminStatsSnapshot)
+		}
+		return nil
+	}
+	sessionEnded := func() bool {
+		if hasAdminSession(r) {
+			return false
+		}
+		_ = write("event: session-ended\ndata: {}\n\n")
+		return true
+	}
+
+	header := w.Header()
+	header.Set("Content-Type", "text/event-stream")
+	header.Set("Cache-Control", "no-cache, no-store, no-transform")
+	header.Set("X-Accel-Buffering", "no")
+	s := adminEvents.subscribe()
+	defer adminEvents.unsubscribe(s)
+	if !hasAdminSession(r) {
+		header.Del("Content-Type")
+		http.Redirect(w, r, "/login", http.StatusFound)
+		return
+	}
+	if err := sendChanges(adminRequestsChanged | adminStatsChanged); err != nil {
+		return
+	}
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+	nextUpdate := time.Now().Add(100 * time.Millisecond)
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-s.wake:
+			// 首次变化立即发出，后续突发变化每 100ms 合并为一次最新快照。
+			if delay := time.Until(nextUpdate); delay > 0 {
+				if err := waitForRetry(r.Context(), delay); err != nil {
+					return
+				}
+			}
+			flags := adminEvents.take(s)
+			if sessionEnded() {
+				return
+			}
+			if err := sendChanges(flags); err != nil {
+				return
+			}
+			if flags != 0 {
+				nextUpdate = time.Now().Add(100 * time.Millisecond)
+			}
+		case <-heartbeat.C:
+			if sessionEnded() {
+				return
+			}
+			if checkAndResetDailyStats() {
+				adminEvents.publish(adminStatsChanged)
+			}
+			if err := write(": heartbeat\n\n"); err != nil {
+				return
+			}
+		}
+	}
+}
+
 func adminPageHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write([]byte(adminHTML))
+	page := adminHTML
+	if adminPassword != "" {
+		page = strings.Replace(page, "<body>", `<body data-session>`, 1)
+	}
+	w.Write([]byte(page))
 }
 
 func renderLoginPage(w http.ResponseWriter, msg string) {
@@ -9500,6 +10421,9 @@ body::before{content:'';position:fixed;inset:0;background:radial-gradient(900px 
 .tbl input:focus,.tbl textarea:focus,.tbl select:focus,.effort-row input:focus,.upstream-field input:focus,.upstream-field textarea:focus,.upstream-field select:focus,.form-group input:focus,.form-group textarea:focus,.form-group select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-dim)}
 .tbl th:last-child,.tbl td:last-child{width:64px;text-align:center;white-space:nowrap}
 .tbl .btn{padding:4px 10px;font-size:11px}
+#clientKeysTable th:last-child,#clientKeysTable td:last-child{width:auto;text-align:right;white-space:nowrap}
+#clientKeysTable td:first-child{width:28%}
+#clientKeysTable td .btn{margin-left:4px}
 .empty-hint{color:var(--text-ter);font-size:12.5px;padding:22px 16px;text-align:center;background:var(--surface)}
 .tbl .empty-hint{background:transparent;border:none}
 #statsTable th:last-child,#dailyTable th:last-child{width:auto;text-align:left}
@@ -9607,6 +10531,20 @@ body::before{content:'';position:fixed;inset:0;background:radial-gradient(900px 
 .stats-header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px}
 .stats-header .btns{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .inline-status{font-size:11px;color:var(--text-ter);margin-left:4px}
+#statsContent{overflow-x:auto}
+.live-section-heading{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 8px}
+.live-section-heading h3{font-size:13px;font-weight:650;margin:0}
+.live-count,.live-connection{display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:999px;background:var(--surface-2);color:var(--text-sec);font-size:11.5px;white-space:nowrap}
+.live-connection::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor}
+.live-connection[data-state="connected"]{background:var(--green-dim);color:var(--green)}
+.live-connection[data-state="offline"]{background:var(--orange-dim);color:var(--orange)}
+.live-requests{margin-bottom:18px}
+.live-requests .tbl{min-width:670px}
+.live-requests .tbl td{overflow-wrap:anywhere}
+.live-requests .tbl .live-mono{font-family:var(--mono);font-size:11.5px}
+.live-requests .tbl .live-secondary{display:block;color:var(--text-sec);font-size:11px}
+.live-requests .tbl .live-waiting{color:var(--orange);white-space:nowrap}
+.live-requests .tbl .live-active{color:var(--green)}
 
 /* ---------- 底部操作栏 ---------- */
 .action-bar{position:sticky;bottom:14px;z-index:55;display:flex;align-items:center;gap:12px;margin-top:20px;padding:11px 14px;border:1px solid var(--border);border-radius:14px;background:var(--header-bg);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:var(--shadow)}
@@ -9615,10 +10553,17 @@ body::before{content:'';position:fixed;inset:0;background:radial-gradient(900px 
 .action-status.dirty::before{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--orange);margin-right:7px;vertical-align:1px}
 
 /* ---------- Toast ---------- */
-#toast{position:fixed;top:18px;right:18px;padding:12px 18px;border-radius:12px;font-size:13px;font-weight:600;color:#fff;opacity:0;transition:opacity .22s,transform .22s;z-index:999;transform:translateY(-10px);pointer-events:none;box-shadow:0 12px 30px -12px rgba(0,0,0,.5)}
+#toast{position:fixed;top:18px;left:18px;max-width:min(480px,calc(100% - 36px));overflow-wrap:anywhere;padding:12px 18px;border-radius:12px;font-size:13px;font-weight:600;color:#fff;opacity:0;transition:opacity .22s,transform .22s;z-index:999;transform:translateY(-10px);pointer-events:none;box-shadow:0 12px 30px -12px rgba(0,0,0,.5)}
 #toast.success{background:rgba(22,163,74,.94)}
 #toast.error{background:rgba(220,38,38,.94)}
 #toast.show{opacity:1;transform:translateY(0)}
+
+/* ---------- 页内确认弹窗 ---------- */
+.confirm-dialog{margin:auto;width:min(400px,calc(100% - 32px));padding:22px;border:1px solid var(--border-light);border-radius:var(--radius);background:var(--surface);color:var(--text);box-shadow:var(--shadow)}
+.confirm-dialog::backdrop{background:rgba(11,13,19,.55)}
+.confirm-dialog h2{font-size:16px;margin-bottom:7px}
+.confirm-dialog p{color:var(--text-sec);overflow-wrap:anywhere}
+.confirm-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px;margin-top:18px}
 
 /* ---------- 响应式 ---------- */
 @media(max-width:820px){
@@ -9653,7 +10598,7 @@ body::before{content:'';position:fixed;inset:0;background:radial-gradient(900px 
 </div>
 <div class="header-actions">
 <button class="theme-toggle icon-btn" onclick="toggleTheme()" title="切换主题">☀</button>
-<form method="post" action="/logout" style="margin:0"><button class="icon-btn" type="submit" title="退出登录" style="font-size:12px;font-weight:600">退出</button></form>
+<form id="logoutForm" method="post" action="/logout" style="margin:0"><button class="icon-btn" type="submit" title="退出登录" style="font-size:12px;font-weight:600">退出</button></form>
 </div>
 </header>
 
@@ -9661,6 +10606,7 @@ body::before{content:'';position:fixed;inset:0;background:radial-gradient(900px 
 <a href="#sec-stats">统计</a>
 <a href="#sec-upstreams">上游配置</a>
 <a href="#sec-aliases">模型映射</a>
+<a href="#sec-keys">API 密钥</a>
 <a href="#sec-proxies">代理出口</a>
 </nav>
 
@@ -9669,15 +10615,19 @@ body::before{content:'';position:fixed;inset:0;background:radial-gradient(900px 
 <div class="section-icon green">▦</div>
 <div>
 <div class="section-title">Token 统计</div>
-<div class="section-sub">今日明细与最近 29 天历史，每 5 秒自动刷新</div>
+<div class="section-sub">正在处理的请求、今日明细与最近 7 天统计</div>
 </div>
 <div class="spacer"></div>
 <div class="section-actions">
+<span id="eventsStatus" class="live-connection" role="status">连接中…</span>
 <button class="btn btn-default" onclick="reloadConfig()">刷新配置</button>
-<button class="btn btn-danger" onclick="resetStats()">清空统计</button>
-<span id="resetStatus" class="inline-status"></span>
+<button class="btn btn-danger" onclick="resetStats(this)">清空统计</button>
 </div>
 </div>
+<div class="live-section-heading">
+<h3>正在处理的请求</h3><span id="activeRequestCount" class="live-count">—</span>
+</div>
+<div id="activeRequestsContent" class="table-wrap live-requests" tabindex="0" role="region" aria-label="正在处理的请求"><div class="empty-hint">正在订阅请求…</div></div>
 <div id="statsContent"><div class="empty-hint">加载中...</div></div>
 </section>
 
@@ -9691,7 +10641,6 @@ body::before{content:'';position:fixed;inset:0;background:radial-gradient(900px 
 <div class="spacer"></div>
 <div class="section-actions">
 <button class="btn btn-default" onclick="addUpstreamRow()">添加上游</button>
-<button class="btn btn-primary" onclick="saveConfig('上游配置')">保存上游</button>
 </div>
 </div>
 <div class="upstream-list" id="upstreamList"></div>
@@ -9707,7 +10656,6 @@ body::before{content:'';position:fixed;inset:0;background:radial-gradient(900px 
 <div class="spacer"></div>
 <div class="section-actions">
 <button class="btn btn-default" onclick="addAliasRow()">添加别名</button>
-<button class="btn btn-primary" onclick="saveConfig()">保存全部</button>
 </div>
 </div>
 <div class="table-wrap">
@@ -9727,6 +10675,27 @@ body::before{content:'';position:fixed;inset:0;background:radial-gradient(900px 
 </details>
 </section>
 
+<section class="card" id="sec-keys">
+<div class="section-head">
+<div class="section-icon">⚿</div>
+<div>
+<div class="section-title">客户端 API 密钥</div>
+<div class="section-sub">设置后 /v1/* 请求必须携带密钥（Authorization: Bearer 或 x-api-key）；留空则保持开放访问</div>
+</div>
+<div class="spacer"></div>
+<div class="section-actions">
+<button class="btn btn-default" onclick="addClientKeyRow()">生成密钥</button>
+<button class="btn btn-default" onclick="addCustomClientKeyRow()">添加自定义密钥</button>
+</div>
+</div>
+<div class="table-wrap">
+<table class="tbl" id="clientKeysTable">
+<thead><tr><th>名称</th><th>密钥</th><th></th></tr></thead>
+<tbody></tbody>
+</table>
+</div>
+</section>
+
 <section class="card" id="sec-proxies">
 <div class="section-head">
 <div class="section-icon">⇢</div>
@@ -9737,7 +10706,6 @@ body::before{content:'';position:fixed;inset:0;background:radial-gradient(900px 
 <div class="spacer"></div>
 <div class="section-actions">
 <button class="btn btn-default" onclick="addSocks5Row()">添加代理</button>
-<button class="btn btn-primary" onclick="saveConfig()">保存全部</button>
 </div>
 </div>
 <div class="table-wrap">
@@ -9753,20 +10721,90 @@ body::before{content:'';position:fixed;inset:0;background:radial-gradient(900px 
 <button class="btn btn-primary btn-lg" onclick="saveConfig()">保存全部</button>
 </div>
 </div>
-<div id="toast"></div>
+<div id="toast" role="status" aria-atomic="true"></div>
+<dialog class="confirm-dialog" id="confirmDialog" aria-labelledby="confirmTitle" aria-describedby="confirmDescription">
+<form method="dialog">
+<h2 id="confirmTitle"></h2>
+<p id="confirmDescription"></p>
+<div class="confirm-actions">
+<button class="btn btn-default" value="cancel" autofocus>取消</button>
+<button class="btn btn-danger" value="confirm" id="confirmAction"></button>
+</div>
+</form>
+</dialog>
 
 <script>
-let aliasData={},effortData={},modelListByUpstream={},upstreamData={},socks5Data=[];
+let aliasData={},effortData={},modelListByUpstream={},upstreamData={},socks5Data=[],clientKeysData=[];
 // 未保存修改提示：配置区有输入时点亮底部状态，保存/加载后清除；离开页面前提醒。
 let configDirty=false;
 function markConfigDirty(){if(configDirty)return;configDirty=true;const el=document.getElementById('dirtyHint');if(el){el.textContent='有未保存的修改，点击右侧按钮保存';el.classList.add('dirty')}}
 function clearConfigDirty(){configDirty=false;const el=document.getElementById('dirtyHint');if(el){el.textContent='所有修改已保存';el.classList.remove('dirty')}}
-document.addEventListener('input',e=>{if(e.target.closest&&e.target.closest('#sec-upstreams,#sec-aliases,#sec-proxies'))markConfigDirty()});
-document.addEventListener('change',e=>{if(e.target.closest&&e.target.closest('#sec-upstreams,#sec-aliases,#sec-proxies'))markConfigDirty()});
+document.addEventListener('input',e=>{if(e.target.closest&&e.target.closest('#sec-upstreams,#sec-aliases,#sec-keys,#sec-proxies'))markConfigDirty()});
+document.addEventListener('change',e=>{if(e.target.closest&&e.target.closest('#sec-upstreams,#sec-aliases,#sec-keys,#sec-proxies'))markConfigDirty()});
 window.addEventListener('beforeunload',e=>{if(configDirty){e.preventDefault();e.returnValue=''}});
+document.getElementById('logoutForm').addEventListener('submit',async event=>{
+  if(!configDirty)return;
+  event.preventDefault();
+  const form=event.currentTarget;
+  if(!await askConfirmation('退出登录？','退出后，未保存的配置修改会丢失。','放弃修改并退出'))return;
+  configDirty=false;
+  form.submit();
+});
 function toggleTheme(){const d=document.documentElement;const cur=d.getAttribute('data-theme');const next=cur==='dark'?null:'dark';if(next)d.setAttribute('data-theme',next);else d.removeAttribute('data-theme');localStorage.setItem('theme',next||'light');document.querySelector('.theme-toggle').textContent=next==='dark'?'🌙':'☀'}
 (function(){const t=localStorage.getItem('theme');if(t==='dark'){document.documentElement.setAttribute('data-theme','dark');document.addEventListener('DOMContentLoaded',()=>{const b=document.querySelector('.theme-toggle');if(b)b.textContent='🌙'})}})();
-function reloadConfig(){const sy=window.scrollY;fetch('/api/reload',{method:'POST'}).then(r=>r.json()).then(d=>{showToast('会话已刷新，模型 '+d.models+' 个','success')}).catch(()=>{}).finally(()=>{loadConfig();loadStats();setTimeout(()=>window.scrollTo(0,sy),100)})}
+let lastAdminRequest=Date.now();
+let adminSessionProbe=null;
+function checkAdminSession(){
+  if(!document.body.hasAttribute('data-session'))return Promise.resolve('valid');
+  if(!adminSessionProbe){
+    const ctrl=new AbortController();
+    const timeout=setTimeout(()=>ctrl.abort(),5000);
+    adminSessionProbe=fetch('/api/session',{cache:'no-store',redirect:'error',signal:ctrl.signal}).then(response=>{
+      if(response.status===204)return 'valid';
+      if(response.status===401&&response.headers.get('X-LLM2API-Session')==='invalid')return 'invalid';
+      return 'unknown';
+    }).catch(()=> 'unknown').finally(()=>{
+      clearTimeout(timeout);
+      adminSessionProbe=null;
+    });
+  }
+  return adminSessionProbe;
+}
+async function adminFetch(url,options,onExpired){
+  lastAdminRequest=Date.now();
+  const response=await fetch(url,options);
+  if(response.redirected){
+    if(new URL(response.url).pathname==='/login'){
+      if(await checkAdminSession()==='invalid'){
+        onExpired?.();
+        window.location.assign('/login');
+        throw new Error('登录已过期，请重新登录');
+      }
+      throw new Error('管理请求未通过登录校验，请重试');
+    }
+    throw new Error('管理接口返回了非预期的重定向');
+  }
+  return response;
+}
+// 仅在实际操作时续期，合并连续输入，空闲标签页不会定时发请求。
+if(document.body.hasAttribute('data-session')){
+  const recordActivity=event=>{
+    if(!event.isTrusted||document.hidden||Date.now()-lastAdminRequest<60000)return;
+    adminFetch('/api/session',{method:'POST'}).catch(()=>{});
+  };
+  for(const name of ['pointerdown','keydown','input','wheel','touchmove']){
+    document.addEventListener(name,recordActivity,{passive:true,capture:true});
+  }
+}
+async function reloadConfig(){
+  try{
+    const r=await adminFetch('/api/reload',{method:'POST'});
+    const d=await r.json().catch(()=>null);
+    if(!r.ok||d?.status!=='ok')throw new Error(d?.error||'HTTP '+r.status);
+    showToast('配置已重载，模型 '+d.models+' 个','success');
+    loadConfig();
+  }catch(e){showToast('配置重载失败: '+e.message,'error')}
+}
 function apiTypeSelectHtml(selected){const v=selected||'openai';return '<select data-field="api_type" onchange="onUpstreamTypeChange(this)"><option value="openai"'+(v==='openai'?' selected':'')+'>OpenAI</option><option value="anthropic"'+(v==='anthropic'?' selected':'')+'>Anthropic</option><option value="openai-responses"'+(v==='openai-responses'?' selected':'')+'>Responses</option></select>'}
 function upstreamTypeLabel(value){if(value==='anthropic')return 'Anthropic';if(value==='openai-responses')return 'Responses';return 'OpenAI'}
 function nonEmptyLineCount(value){return String(value||'').split(/\r?\n/).map(s=>s.trim()).filter(Boolean).length}
@@ -9778,7 +10816,7 @@ function modelTestHtml(models){return '<div class="field-hint">使用当前未�
 const modelNameCollator=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
 // Keeps the first occurrence of each key; blank lines and order are preserved. Form-only, with undo.
 function dedupeKeyLines(raw){const seen=new Set();let removed=0;const lines=String(raw||'').split(/\r\n|\r|\n/).filter(line=>{const k=line.trim();if(!k)return true;if(seen.has(k)){removed++;return false}seen.add(k);return true});return {value:lines.join('\n'),removed}}
-function dedupeUpstreamKeys(btn){const card=btn.closest('.upstream-item');const input=card&&card.querySelector('[data-field="api_key"]');const note=card&&card.querySelector('.key-dedupe-result');if(!input||!note)return;const before=input.value;const r=dedupeKeyLines(before);note.textContent='';if(!r.removed){note.textContent='没有重复的 Key';return}input.value=r.value;updateUpstreamCardSummary(input);const after=input.value;note.append('已删除 '+r.removed+' 个重复 Key（保留首次出现），点击“保存上游”后生效。');const undo=document.createElement('button');undo.type='button';undo.className='btn btn-secondary';undo.style.marginLeft='8px';undo.textContent='撤销';undo.onclick=()=>{if(input.value!==after){note.textContent='Key 已被修改，无法撤销。';return}input.value=before;updateUpstreamCardSummary(input);note.textContent='已撤销，恢复 '+r.removed+' 个重复 Key。'};note.append(undo)}
+function dedupeUpstreamKeys(btn){const card=btn.closest('.upstream-item');const input=card&&card.querySelector('[data-field="api_key"]');const note=card&&card.querySelector('.key-dedupe-result');if(!input||!note)return;const before=input.value;const r=dedupeKeyLines(before);note.textContent='';if(!r.removed){note.textContent='没有重复的 Key';return}input.value=r.value;updateUpstreamCardSummary(input);const after=input.value;note.append('已删除 '+r.removed+' 个重复 Key（保留首次出现），点击底部“保存全部”后生效。');const undo=document.createElement('button');undo.type='button';undo.className='btn btn-secondary';undo.style.marginLeft='8px';undo.textContent='撤销';undo.onclick=()=>{if(input.value!==after){note.textContent='Key 已被修改，无法撤销。';return}input.value=before;updateUpstreamCardSummary(input);note.textContent='已撤销，恢复 '+r.removed+' 个重复 Key。'};note.append(undo)}
 // Test exits come from the current (possibly unsaved) SOCKS5 table; the option value is the proxy addr, '' means direct.
 // Same as Go socks5ProxyRef: proxies sharing an address are told apart by username.
 function proxyRef(p){return p.username?p.username+'@'+p.addr:p.addr}
@@ -9788,32 +10826,78 @@ function testProxyOptionsHtml(selected){let h='<option value="">直连</option>'
 function refreshTestProxies(sel){const v=sel.value;sel.innerHTML=testProxyOptionsHtml(v);sel.value=[...sel.options].some(o=>o.value===v)?v:''}
 // Returns null for direct, the proxy object for a listed exit, or undefined when the chosen exit was removed from the table.
 function selectedTestProxy(card){const sel=card.querySelector('[data-field="test_proxy"]');const ref=sel?sel.value:'';if(!ref)return null;return currentSocks5List().find(p=>proxyRef(p)===ref)}
-async function testUpstreamExits(btn){if(btn._abort){btn._abort.abort();return}const card=btn.closest('.upstream-item');const value=field=>(card.querySelector('[data-field="'+field+'"]')||{}).value||'';const box=card.querySelector('.proxy-test-result');const model=value('model_test').trim(),baseURL=value('base_url').trim();box.textContent='';const summary=document.createElement('div');summary.setAttribute('role','status');box.append(summary);if(!baseURL||!model){summary.textContent='请先填写 Base URL 并选择待测模型';return}const exits=[null,...currentSocks5List()];const body={base_url:baseURL,api_key:value('api_key'),api_type:value('api_type'),model:model,token_limit_parameter:value('test_token_parameter')};const controller=new AbortController();btn._abort=controller;btn.textContent='停止测试';const results=exits.map(p=>({p,state:'pending'}));const rows=results.map(()=>{const row=document.createElement('div');box.append(row);return row});const render=(i)=>{const r=results[i],row=rows[i];row.textContent='';const label=document.createElement('span');const map={pending:['…','测试中',''],ok:['✓','可用','var(--green)'],blocked:['!','上游拒绝','var(--orange)'],proxy:['✗','代理不可用','var(--red)'],fail:['?','失败',''],stopped:['–','已停止','']};const s=map[r.state];label.textContent=s[0]+' '+s[1];if(s[2])label.style.color=s[2];row.append(proxyLabel(r.p)+' · ',label,r.msg?' · '+r.msg:'')};results.forEach((_,i)=>render(i));let done=0;const update=final=>{const ok=results.filter(r=>r.state==='ok').sort((a,b)=>a.ms-b.ms);summary.textContent=(final?(controller.signal.aborted?'测试已停止':'测试完成'):'测试中 '+done+'/'+exits.length)+' · '+model+'：可用 '+ok.length+'/'+exits.length+(ok.length?' · 最快 '+proxyLabel(ok[0].p)+' '+ok[0].ms+' ms':'')};update(false);let next=0;const worker=async()=>{while(next<results.length){const i=next++,r=results[i];if(controller.signal.aborted){r.state='stopped'}else{const req=new AbortController(),stop=()=>req.abort();controller.signal.addEventListener('abort',stop);const timer=setTimeout(stop,65000);try{const resp=await fetch('/api/upstream/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({},body,{proxy:r.p})),signal:req.signal});if(resp.redirected){controller.abort();throw new Error('登录已过期，请重新登录')}if(!resp.ok)throw new Error((await resp.text()).trim());const d=await resp.json();r.ms=d.latency_ms;if(d.success){r.state='ok';r.msg=d.latency_ms+' ms'+(d.ttfb_ms!=null?'（首字节 '+d.ttfb_ms+' ms）':'')}else if(d.proxy_error){r.state='proxy';r.msg=d.error}else if(d.status_code){r.state='blocked';r.msg=d.latency_ms+' ms · '+d.error}else{r.state='fail';r.msg=d.error}}catch(e){if(e.name==='AbortError'&&controller.signal.aborted)r.state='stopped';else{r.state='fail';r.msg=e.name==='AbortError'?'请求超时':e.message}}finally{clearTimeout(timer);controller.signal.removeEventListener('abort',stop)}}done++;render(i);update(false)}};try{await Promise.all(Array.from({length:results.length},worker))}finally{btn._abort=null;btn.textContent='测试全部出口';update(true);const ok=results.map((r,i)=>[r,i]).filter(([r])=>r.state==='ok').sort((a,b)=>a[0].ms-b[0].ms);if(ok.length){const sel=card.querySelector('[data-field="test_proxy"]');const pick=document.createElement('button');pick.type='button';pick.className='btn btn-secondary';pick.style.marginLeft='8px';pick.textContent='选用最快出口';pick.onclick=()=>{if(!sel)return;refreshTestProxies(sel);const ref=ok[0][0].p?proxyRef(ok[0][0].p):'';if(![...sel.options].some(o=>o.value===ref)){pick.textContent='该出口已不在代理表中';return}sel.value=ref;pick.textContent='已选用 '+proxyLabel(ok[0][0].p)};summary.append(pick)}}}
+async function testUpstreamExits(btn){if(btn._abort){btn._abort.abort();return}const card=btn.closest('.upstream-item');const value=field=>(card.querySelector('[data-field="'+field+'"]')||{}).value||'';const box=card.querySelector('.proxy-test-result');const model=value('model_test').trim(),baseURL=value('base_url').trim();box.textContent='';const summary=document.createElement('div');summary.setAttribute('role','status');box.append(summary);if(!baseURL||!model){summary.textContent='请先填写 Base URL 并选择待测模型';return}const exits=[null,...currentSocks5List()];const body={base_url:baseURL,api_key:value('api_key'),api_type:value('api_type'),model:model,token_limit_parameter:value('test_token_parameter')};const controller=new AbortController();btn._abort=controller;btn.textContent='停止测试';const results=exits.map(p=>({p,state:'pending'}));const rows=results.map(()=>{const row=document.createElement('div');box.append(row);return row});const render=(i)=>{const r=results[i],row=rows[i];row.textContent='';const label=document.createElement('span');const map={pending:['…','测试中',''],ok:['✓','可用','var(--green)'],blocked:['!','上游拒绝','var(--orange)'],proxy:['✗','代理不可用','var(--red)'],fail:['?','失败',''],stopped:['–','已停止','']};const s=map[r.state];label.textContent=s[0]+' '+s[1];if(s[2])label.style.color=s[2];row.append(proxyLabel(r.p)+' · ',label,r.msg?' · '+r.msg:'')};results.forEach((_,i)=>render(i));let done=0;const update=final=>{const ok=results.filter(r=>r.state==='ok').sort((a,b)=>a.ms-b.ms);summary.textContent=(final?(controller.signal.aborted?'测试已停止':'测试完成'):'测试中 '+done+'/'+exits.length)+' · '+model+'：可用 '+ok.length+'/'+exits.length+(ok.length?' · 最快 '+proxyLabel(ok[0].p)+' '+ok[0].ms+' ms':'')};update(false);let next=0;const worker=async()=>{while(next<results.length){const i=next++,r=results[i];if(controller.signal.aborted){r.state='stopped'}else{const req=new AbortController(),stop=()=>req.abort();controller.signal.addEventListener('abort',stop);const timer=setTimeout(stop,65000);try{const resp=await adminFetch('/api/upstream/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({},body,{proxy:r.p})),signal:req.signal},()=>controller.abort());if(!resp.ok)throw new Error((await resp.text()).trim());const d=await resp.json();r.ms=d.latency_ms;if(d.success){r.state='ok';r.msg=d.latency_ms+' ms'+(d.ttfb_ms!=null?'（首字节 '+d.ttfb_ms+' ms）':'')}else if(d.proxy_error){r.state='proxy';r.msg=d.error}else if(d.status_code){r.state='blocked';r.msg=d.latency_ms+' ms · '+d.error}else{r.state='fail';r.msg=d.error}}catch(e){if(e.name==='AbortError'&&controller.signal.aborted)r.state='stopped';else{r.state='fail';r.msg=e.name==='AbortError'?'请求超时':e.message}}finally{clearTimeout(timer);controller.signal.removeEventListener('abort',stop)}}done++;render(i);update(false)}};try{await Promise.all(Array.from({length:results.length},worker))}finally{btn._abort=null;btn.textContent='测试全部出口';update(true);const ok=results.map((r,i)=>[r,i]).filter(([r])=>r.state==='ok').sort((a,b)=>a[0].ms-b[0].ms);if(ok.length){const sel=card.querySelector('[data-field="test_proxy"]');const pick=document.createElement('button');pick.type='button';pick.className='btn btn-secondary';pick.style.marginLeft='8px';pick.textContent='选用最快出口';pick.onclick=()=>{if(!sel)return;refreshTestProxies(sel);const ref=ok[0][0].p?proxyRef(ok[0][0].p):'';if(![...sel.options].some(o=>o.value===ref)){pick.textContent='该出口已不在代理表中';return}sel.value=ref;pick.textContent='已选用 '+proxyLabel(ok[0][0].p)};summary.append(pick)}}}
 function testModelOptionsHtml(models){const list=Array.from(new Set((Array.isArray(models)?models:String(models||'').split(',')).map(s=>String(s).trim()).filter(Boolean))).sort(modelNameCollator.compare);return list.length?list.map(m=>'<option value="'+esc(m)+'">'+esc(m)+'</option>').join(''):'<option value="">（请先填写自定义模型）</option>'}
 function refreshTestModels(sel){const card=sel.closest('.upstream-item');const input=card&&card.querySelector('[data-field="custom_models"]');const value=sel.value;sel.innerHTML=testModelOptionsHtml(input?input.value:'');if([...sel.options].some(o=>o.value===value))sel.value=value}
-async function testUpstreamModel(btn){const card=btn.closest('.upstream-item');const value=field=>(card.querySelector('[data-field="'+field+'"]')||{}).value||'';const model=value('model_test').trim();const result=card.querySelector('.model-test-result');if(!model||!value('base_url').trim()){result.textContent='请先填写 Base URL 并选择待测模型';return}const exit=selectedTestProxy(card);if(exit===undefined){result.textContent='所选代理出口已不在代理表中，请重新选择';return}const body={base_url:value('base_url').trim(),api_key:value('api_key'),api_type:value('api_type'),model:model,token_limit_parameter:value('test_token_parameter'),proxy:exit};btn.disabled=true;btn.textContent='测试中…';result.textContent='正在测试 '+model+'（'+proxyLabel(exit)+'，使用点击时的配置）…';const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),65000);try{const r=await fetch('/api/upstream/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:controller.signal});if(r.redirected)throw new Error('登录已过期，请重新登录');if(!r.ok)throw new Error(await r.text());const d=await r.json();result.textContent=(d.success?'✓ 测试通过':'✗ 测试失败')+' · '+model+' · '+proxyLabel(exit)+' · '+d.latency_ms+' ms'+(d.status_code?' · HTTP '+d.status_code:'')+'\n'+(d.success?d.reply:d.error)}catch(e){result.textContent='✗ '+model+'：'+(e.name==='AbortError'?'测试超时':e.message)}finally{clearTimeout(timer);btn.disabled=false;btn.textContent='测试模型'}}
+async function testUpstreamModel(btn){const card=btn.closest('.upstream-item');const value=field=>(card.querySelector('[data-field="'+field+'"]')||{}).value||'';const model=value('model_test').trim();const result=card.querySelector('.model-test-result');if(!model||!value('base_url').trim()){result.textContent='请先填写 Base URL 并选择待测模型';return}const exit=selectedTestProxy(card);if(exit===undefined){result.textContent='所选代理出口已不在代理表中，请重新选择';return}const body={base_url:value('base_url').trim(),api_key:value('api_key'),api_type:value('api_type'),model:model,token_limit_parameter:value('test_token_parameter'),proxy:exit};btn.disabled=true;btn.textContent='测试中…';result.textContent='正在测试 '+model+'（'+proxyLabel(exit)+'，使用点击时的配置）…';const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),65000);try{const r=await adminFetch('/api/upstream/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:controller.signal});if(!r.ok)throw new Error(await r.text());const d=await r.json();result.textContent=(d.success?'✓ 测试通过':'✗ 测试失败')+' · '+model+' · '+proxyLabel(exit)+' · '+d.latency_ms+' ms'+(d.status_code?' · HTTP '+d.status_code:'')+'\n'+(d.success?d.reply:d.error)}catch(e){result.textContent='✗ '+model+'：'+(e.name==='AbortError'?'测试超时':e.message)}finally{clearTimeout(timer);btn.disabled=false;btn.textContent='测试模型'}}
 const KEY_STATUS={pending:['…','验证中',''],valid:['✓','有效','var(--green)'],invalid:['✗','无效或无权限','var(--red)'],limited:['!','限流或余额不足','var(--orange)'],unknown:['?','无法确定',''],stopped:['–','已停止','']};
 function maskKey(k){return k.length>12?k.slice(0,6)+'…'+k.slice(-4):k.slice(0,2)+'…'}
 function parseKeyLines(raw){const seen=new Set(),items=[];let dup=0;String(raw||'').split(/\r\n|\r|\n/).forEach((line,i)=>{const k=line.trim();if(!k)return;if(seen.has(k)){dup++;return}seen.add(k);items.push({key:k,line:i+1})});return {items,dup}}
 function setKeyRow(row,item,status,msg){const s=KEY_STATUS[status];row.textContent='';const label=document.createElement('span');label.textContent=s[0]+' '+s[1];if(s[2])label.style.color=s[2];row.append('第 '+item.line+' 行 '+maskKey(item.key)+' · ',label,msg?' · '+msg:'')}
-async function checkUpstreamKeys(btn){if(btn._abort){btn._abort.abort();return}const card=btn.closest('.upstream-item');const value=field=>(card.querySelector('[data-field="'+field+'"]')||{}).value||'';const box=card.querySelector('.key-check-result');const model=value('model_test').trim(),baseURL=value('base_url').trim(),apiType=value('api_type'),tokenParam=value('test_token_parameter');const {items,dup}=parseKeyLines(value('api_key'));box.textContent='';const summary=document.createElement('div');summary.setAttribute('role','status');box.append(summary);if(!baseURL||!model){summary.textContent='请先填写 Base URL 并选择待测模型';return}if(!items.length){summary.textContent='请先填写 API Key';return}const exit=selectedTestProxy(card);if(exit===undefined){summary.textContent='所选代理出口已不在代理表中，请重新选择';return}const controller=new AbortController();btn._abort=controller;btn.textContent='停止验证';const counts={valid:0,invalid:0,limited:0,unknown:0,stopped:0};const failed={};let done=0;const update=final=>{summary.textContent=(final?(controller.signal.aborted?'验证已停止':'验证完成'):'验证中 '+done+'/'+items.length)+' · '+model+' · '+proxyLabel(exit)+'：有效 '+counts.valid+' · 无效 '+counts.invalid+' · 受限 '+counts.limited+' · 无法确定 '+counts.unknown+(counts.stopped?' · 已停止 '+counts.stopped:'')+(dup?' · 跳过重复 '+dup:'')};const rows=items.map(item=>{const row=document.createElement('div');setKeyRow(row,item,'pending','');box.append(row);return row});update(false);let next=0;const worker=async()=>{while(next<items.length){const i=next++,item=items[i];let status='unknown',msg='',group='';if(controller.signal.aborted){status='stopped'}else{const req=new AbortController(),stop=()=>req.abort();controller.signal.addEventListener('abort',stop);const timer=setTimeout(stop,65000);try{const r=await fetch('/api/upstream/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({base_url:baseURL,api_key:item.key,api_type:apiType,model:model,token_limit_parameter:tokenParam,proxy:exit}),signal:req.signal});if(r.redirected){controller.abort();throw new Error('登录已过期，请重新登录')}if(!r.ok)throw new Error((await r.text()).trim());const d=await r.json();status=['valid','invalid','limited'].includes(d.key_status)?d.key_status:'unknown';msg=d.latency_ms+' ms'+(status==='valid'&&d.status_code?' · HTTP '+d.status_code:'')+(status!=='valid'&&d.error?' · '+d.error:'');if(status!=='valid')group=keyErrorGroup(d.status_code,d.error_code)}catch(e){if(e.name==='AbortError'&&controller.signal.aborted)status='stopped';else{msg=e.name==='AbortError'?'请求超时':e.message;group=e.name==='AbortError'?'请求超时':'请求失败'}}finally{clearTimeout(timer);controller.signal.removeEventListener('abort',stop)}}counts[status]++;if(group)(failed[group]=failed[group]||[]).push(item.key);done++;setKeyRow(rows[i],item,status,msg);update(false)}};try{await Promise.all(Array.from({length:Math.min(3,items.length)},worker))}finally{btn._abort=null;btn.textContent='验证全部 Key';update(true);renderKeyCleanup(card,failed,box)}}
+async function checkUpstreamKeys(btn){if(btn._abort){btn._abort.abort();return}const card=btn.closest('.upstream-item');const value=field=>(card.querySelector('[data-field="'+field+'"]')||{}).value||'';const box=card.querySelector('.key-check-result');const model=value('model_test').trim(),baseURL=value('base_url').trim(),apiType=value('api_type'),tokenParam=value('test_token_parameter');const {items,dup}=parseKeyLines(value('api_key'));box.textContent='';const summary=document.createElement('div');summary.setAttribute('role','status');box.append(summary);if(!baseURL||!model){summary.textContent='请先填写 Base URL 并选择待测模型';return}if(!items.length){summary.textContent='请先填写 API Key';return}const exit=selectedTestProxy(card);if(exit===undefined){summary.textContent='所选代理出口已不在代理表中，请重新选择';return}const controller=new AbortController();btn._abort=controller;btn.textContent='停止验证';const counts={valid:0,invalid:0,limited:0,unknown:0,stopped:0};const failed={};let done=0;const update=final=>{summary.textContent=(final?(controller.signal.aborted?'验证已停止':'验证完成'):'验证中 '+done+'/'+items.length)+' · '+model+' · '+proxyLabel(exit)+'：有效 '+counts.valid+' · 无效 '+counts.invalid+' · 受限 '+counts.limited+' · 无法确定 '+counts.unknown+(counts.stopped?' · 已停止 '+counts.stopped:'')+(dup?' · 跳过重复 '+dup:'')};const rows=items.map(item=>{const row=document.createElement('div');setKeyRow(row,item,'pending','');box.append(row);return row});update(false);let next=0;const worker=async()=>{while(next<items.length){const i=next++,item=items[i];let status='unknown',msg='',group='';if(controller.signal.aborted){status='stopped'}else{const req=new AbortController(),stop=()=>req.abort();controller.signal.addEventListener('abort',stop);const timer=setTimeout(stop,65000);try{const r=await adminFetch('/api/upstream/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({base_url:baseURL,api_key:item.key,api_type:apiType,model:model,token_limit_parameter:tokenParam,proxy:exit}),signal:req.signal},()=>controller.abort());if(!r.ok)throw new Error((await r.text()).trim());const d=await r.json();status=['valid','invalid','limited'].includes(d.key_status)?d.key_status:'unknown';msg=d.latency_ms+' ms'+(status==='valid'&&d.status_code?' · HTTP '+d.status_code:'')+(status!=='valid'&&d.error?' · '+d.error:'');if(status!=='valid')group=keyErrorGroup(d.status_code,d.error_code)}catch(e){if(e.name==='AbortError'&&controller.signal.aborted)status='stopped';else{msg=e.name==='AbortError'?'请求超时':e.message;group=e.name==='AbortError'?'请求超时':'请求失败'}}finally{clearTimeout(timer);controller.signal.removeEventListener('abort',stop)}}counts[status]++;if(group)(failed[group]=failed[group]||[]).push(item.key);done++;setKeyRow(rows[i],item,status,msg);update(false)}};try{await Promise.all(Array.from({length:Math.min(3,items.length)},worker))}finally{btn._abort=null;btn.textContent='验证全部 Key';update(true);renderKeyCleanup(card,failed,box)}}
 function keyErrorGroup(status,code){return (status?'HTTP '+status:'无 HTTP 响应')+(code?' · '+code:'')}
 function removeKeyLines(raw,keys){const drop=new Set(keys);return String(raw||'').split(/\r\n|\r|\n/).filter(line=>!drop.has(line.trim())).join('\n')}
 // Lists failed keys grouped by HTTP status + upstream error code; nothing is removed until the user selects groups. Changes the form only (save to apply), with undo.
-function renderKeyCleanup(card,failed,box){const input=card.querySelector('[data-field="api_key"]');const groups=Object.keys(failed).sort();if(!input||!groups.length)return;const panel=document.createElement('div');panel.style.cssText='margin:6px 0;padding:8px;border:1px solid var(--border);border-radius:8px';const title=document.createElement('div');title.textContent='按错误类型删除 Key（勾选后删除，只改表单，点击“保存上游”后生效）：';panel.append(title);const boxes=groups.map(g=>{const label=document.createElement('label');label.style.cssText='display:block;margin:4px 0;cursor:pointer';const cb=document.createElement('input');cb.type='checkbox';cb.value=g;label.append(cb,' '+g+'（'+failed[g].length+' 个）');panel.append(label);return cb});const actions=document.createElement('div');actions.style.marginTop='6px';const del=document.createElement('button');del.type='button';del.className='btn btn-danger';del.textContent='删除选中的 Key';const note=document.createElement('span');note.style.marginLeft='8px';del.onclick=()=>{const picked=boxes.filter(b=>b.checked&&!b.disabled);if(!picked.length){note.textContent='请先勾选要删除的错误类型';return}const keys=picked.flatMap(b=>failed[b.value]);const before=input.value;const after=removeKeyLines(before,keys);input.value=after;updateUpstreamCardSummary(input);picked.forEach(b=>{b.disabled=true});note.textContent='已从表单删除 '+keys.length+' 个 Key（'+picked.map(b=>b.value).join('、')+'）。';const undo=document.createElement('button');undo.type='button';undo.className='btn btn-secondary';undo.style.marginLeft='8px';undo.textContent='撤销';undo.onclick=()=>{if(input.value!==after){note.textContent='Key 已被修改，无法撤销。';undo.remove();return}input.value=before;updateUpstreamCardSummary(input);picked.forEach(b=>{b.disabled=false});note.textContent='已撤销，恢复 '+keys.length+' 个 Key。';undo.remove()};note.append(undo)};actions.append(del,note);panel.append(actions);box.insertBefore(panel,box.children[1]||null)}
-async function batchTestModels(btn){const card=btn.closest('.upstream-item');const value=field=>(card.querySelector('[data-field="'+field+'"]')||{}).value||'';const box=card.querySelector('.batch-model-result');if(box.querySelector('.batch-model-panel')){const sb=box.querySelector('.batch-model-panel button');if(sb&&sb._abort)sb._abort.abort();box.textContent='';btn.textContent='批量测试模型';return}btn.textContent='收起批量测试';const baseURL=value('base_url').trim();const apiKey=value('api_key');const apiType=value('api_type');const tokenParam=value('test_token_parameter');const modelsRaw=value('custom_models');const models=Array.from(new Set(String(modelsRaw||'').split(',').map(s=>s.trim()).filter(Boolean))).sort(modelNameCollator.compare);box.textContent='';const failHint=t=>{box.textContent=t;btn.textContent='批量测试模型'};if(!baseURL){failHint('请先填写 Base URL');return}if(!models.length){failHint('请先填写自定义模型');return}const exit=selectedTestProxy(card);if(exit===undefined){failHint('所选代理出口已不在代理表中，请重新选择');return}const panel=document.createElement('div');panel.className='batch-model-panel';panel.style.cssText='margin-top:8px;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)';const header=document.createElement('div');header.style.cssText='font-size:13px;margin-bottom:10px;color:var(--text)';header.innerHTML='<b>选择要测试的模型</b> <span style="color:var(--text-ter)">（使用第一个 Key，走所选出口）</span>';panel.append(header);const selAll=document.createElement('label');selAll.style.cssText='margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--border);font-weight:600';const selAllCb=document.createElement('input');selAllCb.type='checkbox';selAllCb.checked=true;selAllCb.onchange=()=>cbs.forEach(c=>c.checked=selAllCb.checked);const selAllTxt=document.createElement('span');selAllTxt.textContent='全选 / 取消全选（共 '+models.length+' 个）';selAllTxt.style.fontFamily='var(--font)';selAll.append(selAllCb,selAllTxt);panel.append(selAll);const grid=document.createElement('div');grid.className='batch-model-grid';const cbs=models.map(m=>{const label=document.createElement('label');label.title=m;const cb=document.createElement('input');cb.type='checkbox';cb.value=m;cb.checked=true;const txt=document.createElement('span');txt.textContent=m;label.append(cb,txt);grid.append(label);return cb});panel.append(grid);const actions=document.createElement('div');actions.style.cssText='margin-top:12px;padding-top:10px;border-top:1px solid var(--border);display:flex;gap:8px;align-items:center;flex-wrap:wrap';const startBtn=document.createElement('button');startBtn.type='button';startBtn.className='btn btn-secondary';startBtn.textContent='开始测试';const statusSpan=document.createElement('span');actions.append(startBtn,statusSpan);panel.append(actions);const resultBox=document.createElement('div');resultBox.style.cssText='margin-top:8px';panel.append(resultBox);box.append(panel);startBtn.onclick=async()=>{const selected=cbs.filter(c=>c.checked).map(c=>c.value);if(!selected.length){statusSpan.textContent='请至少选择一个模型';return}if(startBtn._abort){startBtn._abort.abort();return}const controller=new AbortController();startBtn._abort=controller;startBtn.textContent='停止测试';cbs.forEach(c=>c.disabled=true);resultBox.innerHTML='';const summary=document.createElement('div');summary.setAttribute('role','status');summary.style.fontWeight='600';resultBox.append(summary);const results=selected.map(m=>({model:m,state:'pending',ms:0,ttfb:0,msg:''}));const rows=results.map(r=>{const row=document.createElement('div');row.style.cssText='padding:3px 0;font-size:13px;overflow-wrap:anywhere';resultBox.append(row);return row});const renderRow=(i)=>{const r=results[i],row=rows[i];const map={pending:['…','测试中',''],ok:['✓','可用','var(--green)'],fail:['✗','不可用','var(--red)'],limited:['!','受限','var(--orange)'],stopped:['–','已停止','']};const s=map[r.state]||map.fail;row.innerHTML='<span style="color:'+s[2]+'">'+s[0]+' '+s[1]+'</span> · '+esc(r.model)+(r.ms?' · '+r.ms+' ms':'')+(r.ttfb?' (首字节 '+r.ttfb+' ms)':'')+(r.msg?' · '+esc(r.msg):'')};results.forEach((_,i)=>renderRow(i));let done=0;const updateSummary=(final)=>{const ok=results.filter(r=>r.state==='ok').length;summary.textContent=(final?(controller.signal.aborted?'测试已停止':'测试完成'):'测试中 '+done+'/'+selected.length)+' · '+proxyLabel(exit)+'：可用 '+ok+' / '+selected.length};updateSummary(false);let next=0;const worker=async()=>{while(next<results.length){const i=next++,r=results[i];if(controller.signal.aborted){r.state='stopped'}else{renderRow(i);const req=new AbortController(),stop=()=>req.abort();controller.signal.addEventListener('abort',stop);const timer=setTimeout(stop,65000);try{const resp=await fetch('/api/upstream/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({base_url:baseURL,api_key:apiKey,api_type:apiType,model:r.model,token_limit_parameter:tokenParam,proxy:exit}),signal:req.signal});if(resp.redirected){controller.abort();throw new Error('登录已过期')}if(!resp.ok)throw new Error((await resp.text()).trim());const d=await resp.json();r.ms=d.latency_ms||0;r.ttfb=d.ttfb_ms||0;if(d.success){r.state='ok'}else if(d.key_status==='limited'){r.state='limited';r.msg=d.error||''}else{r.state='fail';r.msg=d.error||''}}catch(e){if(e.name==='AbortError'&&controller.signal.aborted)r.state='stopped';else{r.state='fail';r.msg=e.name==='AbortError'?'请求超时':e.message}}finally{clearTimeout(timer);controller.signal.removeEventListener('abort',stop)}}done++;renderRow(i);updateSummary(false)}};try{await Promise.all(Array.from({length:selected.length},worker))}finally{startBtn._abort=null;startBtn.textContent='重新测试';cbs.forEach(c=>c.disabled=false);updateSummary(true);const sorted=results.filter(r=>r.state==='ok').sort((a,b)=>a.ms-b.ms);if(sorted.length){const sortDiv=document.createElement('div');sortDiv.style.cssText='margin-top:8px;padding:8px 10px;background:var(--surface);border:1px solid var(--border);border-radius:6px;font-size:13px;line-height:1.7';sortDiv.innerHTML='<b>可用模型（按延迟排序）：</b><br>'+sorted.map((r,i)=>(i+1)+'. '+esc(r.model)+' — '+r.ms+' ms'+(r.ttfb?' (首字节 '+r.ttfb+' ms)':'')).join('<br>');resultBox.append(sortDiv)}}}}
+function renderKeyCleanup(card,failed,box){const input=card.querySelector('[data-field="api_key"]');const groups=Object.keys(failed).sort();if(!input||!groups.length)return;const panel=document.createElement('div');panel.style.cssText='margin:6px 0;padding:8px;border:1px solid var(--border);border-radius:8px';const title=document.createElement('div');title.textContent='按错误类型删除 Key（勾选后删除，只改表单，点击底部“保存全部”后生效）：';panel.append(title);const boxes=groups.map(g=>{const label=document.createElement('label');label.style.cssText='display:block;margin:4px 0;cursor:pointer';const cb=document.createElement('input');cb.type='checkbox';cb.value=g;label.append(cb,' '+g+'（'+failed[g].length+' 个）');panel.append(label);return cb});const actions=document.createElement('div');actions.style.marginTop='6px';const del=document.createElement('button');del.type='button';del.className='btn btn-danger';del.textContent='删除选中的 Key';const note=document.createElement('span');note.style.marginLeft='8px';del.onclick=()=>{const picked=boxes.filter(b=>b.checked&&!b.disabled);if(!picked.length){note.textContent='请先勾选要删除的错误类型';return}const keys=picked.flatMap(b=>failed[b.value]);const before=input.value;const after=removeKeyLines(before,keys);input.value=after;updateUpstreamCardSummary(input);picked.forEach(b=>{b.disabled=true});note.textContent='已从表单删除 '+keys.length+' 个 Key（'+picked.map(b=>b.value).join('、')+'）。';const undo=document.createElement('button');undo.type='button';undo.className='btn btn-secondary';undo.style.marginLeft='8px';undo.textContent='撤销';undo.onclick=()=>{if(input.value!==after){note.textContent='Key 已被修改，无法撤销。';undo.remove();return}input.value=before;updateUpstreamCardSummary(input);picked.forEach(b=>{b.disabled=false});note.textContent='已撤销，恢复 '+keys.length+' 个 Key。';undo.remove()};note.append(undo)};actions.append(del,note);panel.append(actions);box.insertBefore(panel,box.children[1]||null)}
+async function batchTestModels(btn){const card=btn.closest('.upstream-item');const value=field=>(card.querySelector('[data-field="'+field+'"]')||{}).value||'';const box=card.querySelector('.batch-model-result');if(box.querySelector('.batch-model-panel')){const sb=box.querySelector('.batch-model-panel button');if(sb&&sb._abort)sb._abort.abort();box.textContent='';btn.textContent='批量测试模型';return}btn.textContent='收起批量测试';const baseURL=value('base_url').trim();const apiKey=value('api_key');const apiType=value('api_type');const tokenParam=value('test_token_parameter');const modelsRaw=value('custom_models');const models=Array.from(new Set(String(modelsRaw||'').split(',').map(s=>s.trim()).filter(Boolean))).sort(modelNameCollator.compare);box.textContent='';const failHint=t=>{box.textContent=t;btn.textContent='批量测试模型'};if(!baseURL){failHint('请先填写 Base URL');return}if(!models.length){failHint('请先填写自定义模型');return}const exit=selectedTestProxy(card);if(exit===undefined){failHint('所选代理出口已不在代理表中，请重新选择');return}const panel=document.createElement('div');panel.className='batch-model-panel';panel.style.cssText='margin-top:8px;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)';const header=document.createElement('div');header.style.cssText='font-size:13px;margin-bottom:10px;color:var(--text)';header.innerHTML='<b>选择要测试的模型</b> <span style="color:var(--text-ter)">（使用第一个 Key，走所选出口）</span>';panel.append(header);const selAll=document.createElement('label');selAll.style.cssText='margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--border);font-weight:600';const selAllCb=document.createElement('input');selAllCb.type='checkbox';selAllCb.checked=true;selAllCb.onchange=()=>cbs.forEach(c=>c.checked=selAllCb.checked);const selAllTxt=document.createElement('span');selAllTxt.textContent='全选 / 取消全选（共 '+models.length+' 个）';selAllTxt.style.fontFamily='var(--font)';selAll.append(selAllCb,selAllTxt);panel.append(selAll);const grid=document.createElement('div');grid.className='batch-model-grid';const cbs=models.map(m=>{const label=document.createElement('label');label.title=m;const cb=document.createElement('input');cb.type='checkbox';cb.value=m;cb.checked=true;const txt=document.createElement('span');txt.textContent=m;label.append(cb,txt);grid.append(label);return cb});panel.append(grid);const actions=document.createElement('div');actions.style.cssText='margin-top:12px;padding-top:10px;border-top:1px solid var(--border);display:flex;gap:8px;align-items:center;flex-wrap:wrap';const startBtn=document.createElement('button');startBtn.type='button';startBtn.className='btn btn-secondary';startBtn.textContent='开始测试';const statusSpan=document.createElement('span');actions.append(startBtn,statusSpan);panel.append(actions);const resultBox=document.createElement('div');resultBox.style.cssText='margin-top:8px';panel.append(resultBox);box.append(panel);startBtn.onclick=async()=>{const selected=cbs.filter(c=>c.checked).map(c=>c.value);if(!selected.length){statusSpan.textContent='请至少选择一个模型';return}if(startBtn._abort){startBtn._abort.abort();return}const controller=new AbortController();startBtn._abort=controller;startBtn.textContent='停止测试';cbs.forEach(c=>c.disabled=true);resultBox.innerHTML='';const summary=document.createElement('div');summary.setAttribute('role','status');summary.style.fontWeight='600';resultBox.append(summary);const results=selected.map(m=>({model:m,state:'pending',ms:0,ttfb:0,msg:''}));const rows=results.map(r=>{const row=document.createElement('div');row.style.cssText='padding:3px 0;font-size:13px;overflow-wrap:anywhere';resultBox.append(row);return row});const renderRow=(i)=>{const r=results[i],row=rows[i];const map={pending:['…','测试中',''],ok:['✓','可用','var(--green)'],fail:['✗','不可用','var(--red)'],limited:['!','受限','var(--orange)'],stopped:['–','已停止','']};const s=map[r.state]||map.fail;row.innerHTML='<span style="color:'+s[2]+'">'+s[0]+' '+s[1]+'</span> · '+esc(r.model)+(r.ms?' · '+r.ms+' ms':'')+(r.ttfb?' (首字节 '+r.ttfb+' ms)':'')+(r.msg?' · '+esc(r.msg):'')};results.forEach((_,i)=>renderRow(i));let done=0;const updateSummary=(final)=>{const ok=results.filter(r=>r.state==='ok').length;summary.textContent=(final?(controller.signal.aborted?'测试已停止':'测试完成'):'测试中 '+done+'/'+selected.length)+' · '+proxyLabel(exit)+'：可用 '+ok+' / '+selected.length};updateSummary(false);let next=0;const worker=async()=>{while(next<results.length){const i=next++,r=results[i];if(controller.signal.aborted){r.state='stopped'}else{renderRow(i);const req=new AbortController(),stop=()=>req.abort();controller.signal.addEventListener('abort',stop);const timer=setTimeout(stop,65000);try{const resp=await adminFetch('/api/upstream/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({base_url:baseURL,api_key:apiKey,api_type:apiType,model:r.model,token_limit_parameter:tokenParam,proxy:exit}),signal:req.signal},()=>controller.abort());if(!resp.ok)throw new Error((await resp.text()).trim());const d=await resp.json();r.ms=d.latency_ms||0;r.ttfb=d.ttfb_ms||0;if(d.success){r.state='ok'}else if(d.key_status==='limited'){r.state='limited';r.msg=d.error||''}else{r.state='fail';r.msg=d.error||''}}catch(e){if(e.name==='AbortError'&&controller.signal.aborted)r.state='stopped';else{r.state='fail';r.msg=e.name==='AbortError'?'请求超时':e.message}}finally{clearTimeout(timer);controller.signal.removeEventListener('abort',stop)}}done++;renderRow(i);updateSummary(false)}};try{await Promise.all(Array.from({length:selected.length},worker))}finally{startBtn._abort=null;startBtn.textContent='重新测试';cbs.forEach(c=>c.disabled=false);updateSummary(true);const sorted=results.filter(r=>r.state==='ok').sort((a,b)=>a.ms-b.ms);if(sorted.length){const sortDiv=document.createElement('div');sortDiv.style.cssText='margin-top:8px;padding:8px 10px;background:var(--surface);border:1px solid var(--border);border-radius:6px;font-size:13px;line-height:1.7';sortDiv.innerHTML='<b>可用模型（按延迟排序）：</b><br>'+sorted.map((r,i)=>(i+1)+'. '+esc(r.model)+' — '+r.ms+' ms'+(r.ttfb?' (首字节 '+r.ttfb+' ms)':'')).join('<br>');resultBox.append(sortDiv)}}}}
 function buildModelListByUpstreamFromCustomModels(){const grouped={};Object.keys(upstreamData).forEach(name=>{const arr=(upstreamData[name]&&Array.isArray(upstreamData[name].custom_models))?upstreamData[name].custom_models:(typeof (upstreamData[name]||{}).custom_models==='string'?(upstreamData[name].custom_models.split(',').map(s=>s.trim()).filter(Boolean)):[]);grouped[name]=Array.from(new Set(arr)).sort()});return grouped}
 function normalizeAliasData(){const next={};Object.keys(aliasData||{}).forEach(k=>{const raw=aliasData[k];if(typeof raw==='object'&&raw){next[k]={target_model:raw.target_model||'',upstream:raw.upstream||'',socks5_proxy:raw.socks5_proxy||''}}else{next[k]={target_model:typeof raw==='string'?raw:'',upstream:'',socks5_proxy:''}}});aliasData=next}
 function normalizeUpstreamData(cfg){upstreamData=cfg.upstreams||{}}
-async function loadConfig(){const sy=window.scrollY;try{const r=await fetch('/api/config');const cfg=await r.json();aliasData=cfg.model_alias||{};normalizeAliasData();effortData=cfg.reasoning_effort_map||{};socks5Data=cfg.socks5_proxies||[];normalizeUpstreamData(cfg);modelListByUpstream=buildModelListByUpstreamFromCustomModels()
-renderUpstreamTable();renderAliasTable();renderEffortTable();renderSocks5Table();clearConfigDirty();setTimeout(()=>window.scrollTo(0,sy),0)}catch(e){showToast('失败: '+e.message,'error')}}
+async function loadConfig(){const sy=window.scrollY;try{const r=await adminFetch('/api/config');const cfg=await r.json();aliasData=cfg.model_alias||{};normalizeAliasData();effortData=cfg.reasoning_effort_map||{};socks5Data=cfg.socks5_proxies||[];clientKeysData=cfg.client_keys||[];normalizeUpstreamData(cfg);modelListByUpstream=buildModelListByUpstreamFromCustomModels()
+renderUpstreamTable();renderAliasTable();renderEffortTable();renderClientKeysTable();renderSocks5Table();clearConfigDirty();setTimeout(()=>window.scrollTo(0,sy),0)}catch(e){showToast('失败: '+e.message,'error')}}
 function renderUpstreamTable(){const list=document.getElementById('upstreamList');const names=Object.keys(upstreamData).sort();list.innerHTML=names.length?names.map(name=>upstreamCardHtml(name,upstreamData[name],false)).join(''):'<div class="upstream-empty">暂无上游配置，请先添加一个上游。</div>';}
 function addUpstreamRow(){collectUpstreams();const list=document.getElementById('upstreamList');const empty=list.querySelector('.upstream-empty');if(empty)empty.remove();list.insertAdjacentHTML('beforeend',upstreamCardHtml('',{api_type:'openai'},true));const cards=list.querySelectorAll('.upstream-item');const input=cards.length?cards[cards.length-1].querySelector('[data-field="name"]'):null;if(input)input.focus()}
 function delUpstream(btn){collectAliases();const card=btn.closest('.upstream-item');if(card)card.remove();collectUpstreams();modelListByUpstream=buildModelListByUpstreamFromCustomModels();const list=document.getElementById('upstreamList');if(!list.querySelector('.upstream-item'))list.innerHTML='<div class="upstream-empty">暂无上游配置，请先添加一个上游。</div>';renderAliasTable()}
 function collectUpstreams(){const r={};document.querySelectorAll('#upstreamList .upstream-item').forEach(card=>{const name=(card.querySelector('[data-field="name"]')||{}).value?.trim()||'';const baseURL=(card.querySelector('[data-field="base_url"]')||{}).value?.trim()||'';if(!name||!baseURL)return;const apiKey=(card.querySelector('[data-field="api_key"]')||{}).value?.trim()||'';const apiType=(card.querySelector('[data-field="api_type"]')||{}).value||'openai';const customRaw=(card.querySelector('[data-field="custom_models"]')||{}).value?.trim()||'';const reasoningFormat=(card.querySelector('[data-field="responses_reasoning_format"]')||{}).value||'';const up={base_url:baseURL,api_type:apiType};if(apiKey)up.api_key=apiKey;if(customRaw)up.custom_models=customRaw.split(',').map(s=>s.trim()).filter(Boolean);if(apiType==='openai-responses'&&reasoningFormat)up.responses_reasoning_format=reasoningFormat;const keyMode=(card.querySelector('[data-field="key_mode"]')||{}).value||'';if(keyMode==='failover')up.key_mode=keyMode;const acCb=card.querySelector('[data-field="disable_anthropic_auto_cache"]');if(acCb&&acCb.checked)up.disable_anthropic_auto_cache=true;r[name]=up;card.dataset.originalName=name});upstreamData=r;return r}
 function updateUpstreamCardSummary(el){const card=el.closest('.upstream-item');if(!card)return;const name=(card.querySelector('[data-field="name"]')||{}).value?.trim()||'';const baseURL=(card.querySelector('[data-field="base_url"]')||{}).value?.trim()||'';const apiType=(card.querySelector('[data-field="api_type"]')||{}).value||'openai';const apiKey=(card.querySelector('[data-field="api_key"]')||{}).value||'';const customRaw=(card.querySelector('[data-field="custom_models"]')||{}).value||'';card.querySelector('.upstream-summary-name').textContent=name||'未命名上游';card.querySelector('.upstream-summary-url').textContent=baseURL||'尚未配置 Base URL';card.querySelector('.upstream-type-badge').textContent=upstreamTypeLabel(apiType);card.querySelector('.upstream-summary-meta').textContent=nonEmptyLineCount(apiKey)+' Key · '+customModelCount(customRaw)+' 模型';const testSel=card.querySelector('[data-field="model_test"]');if(testSel&&el.dataset.field==='custom_models')refreshTestModels(testSel)}
 function onUpstreamTypeChange(sel){const card=sel.closest('.upstream-item');const field=card?card.querySelector('.responses-format-field'):null;if(field)field.style.display=sel.value==='openai-responses'?'':'none';const acf=card?card.querySelector('.auto-cache-field'):null;if(acf)acf.style.display=sel.value==='anthropic'?'':'none';updateUpstreamCardSummary(sel)}
-function syncUpstreamOptions(){const blanks=[...document.querySelectorAll('#aliasTable tbody tr')].filter(tr=>{const k=tr.querySelector('[data-field="key"]');return k&&!k.value.trim()}).length;collectAliases();collectUpstreams();modelListByUpstream=buildModelListByUpstreamFromCustomModels();renderAliasTable();for(let i=0;i<blanks;i++)addAliasRow()}function fetchUpstreamModels(btn){const card=btn.closest('.upstream-item');if(!card)return;const name=(card.querySelector('[data-field="name"]')||{}).value?.trim()||'';const baseURL=(card.querySelector('[data-field="base_url"]')||{}).value?.trim()||'';if(!baseURL){alert('请先填写 Base URL');return}const apiKey=(card.querySelector('[data-field="api_key"]')||{}).value||'';const apiType=(card.querySelector('[data-field="api_type"]')||{}).value||'openai';const input=card.querySelector('[data-field="custom_models"]');const body={base_url:baseURL,api_type:apiType};if(apiKey)body.api_key=apiKey;const orig=btn.textContent;btn.disabled=true;btn.textContent='获取中…';const ctrl=new AbortController();const timer=setTimeout(()=>ctrl.abort(),12000);fetch('/api/upstream/models?name='+encodeURIComponent(name),{method:'POST',signal:ctrl.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(r=>{if(!r.ok){return r.text().then(t=>{throw new Error(t||('HTTP '+r.status))})}return r.json()}).then(d=>{const arr=Array.isArray(d.models)?d.models:[];if(arr.length===0){alert('上游未返回任何模型');return}input.value=arr.join(', ');updateUpstreamCardSummary(input);syncUpstreamOptions();btn.textContent='已填充 '+arr.length+' 个'}).catch(e=>{alert('获取失败: '+((e&&e.name==='AbortError')?'请求超时（12 秒）':(e&&e.message?e.message:e)))}).finally(()=>{clearTimeout(timer);btn.disabled=false;btn.textContent=orig})}
+function syncUpstreamOptions(){const blanks=[...document.querySelectorAll('#aliasTable tbody tr')].filter(tr=>{const k=tr.querySelector('[data-field="key"]');return k&&!k.value.trim()}).length;collectAliases();collectUpstreams();modelListByUpstream=buildModelListByUpstreamFromCustomModels();renderAliasTable();for(let i=0;i<blanks;i++)addAliasRow()}
+async function fetchUpstreamModels(btn){
+  const card=btn.closest('.upstream-item');
+  if(!card)return;
+  const name=card.querySelector('[data-field="name"]').value.trim();
+  const urlInput=card.querySelector('[data-field="base_url"]');
+  const baseURL=urlInput.value.trim();
+  if(!baseURL){
+    showToast('请先填写 Base URL','error');
+    urlInput.focus();
+    return;
+  }
+  const apiKey=card.querySelector('[data-field="api_key"]').value;
+  const apiType=card.querySelector('[data-field="api_type"]').value;
+  const input=card.querySelector('[data-field="custom_models"]');
+  const body={base_url:baseURL,api_type:apiType};
+  if(apiKey)body.api_key=apiKey;
+  const orig=btn.textContent;
+  btn.disabled=true;
+  btn.textContent='获取中…';
+  const ctrl=new AbortController();
+  const timer=setTimeout(()=>ctrl.abort(),12000);
+  try{
+    const response=await adminFetch('/api/upstream/models?name='+encodeURIComponent(name),{
+      method:'POST',signal:ctrl.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)
+    });
+    if(!response.ok)throw new Error((await response.text()).trim()||('HTTP '+response.status));
+    const data=await response.json();
+    const models=Array.isArray(data.models)?data.models:[];
+    if(!models.length){
+      showToast('上游未返回任何模型','error');
+      return;
+    }
+    input.value=models.join(', ');
+    markConfigDirty();
+    updateUpstreamCardSummary(input);
+    syncUpstreamOptions();
+    showToast('已填充 '+models.length+' 个模型','success');
+  }catch(e){
+    const reason=e.name==='AbortError'?'请求超时（12 秒）':e.message;
+    showToast('获取模型列表失败：'+reason,'error');
+  }finally{
+    clearTimeout(timer);
+    btn.disabled=false;
+    btn.textContent=orig;
+  }
+}
 
 function modelsForUpstream(name){const resolved=(name||'').trim();return modelListByUpstream[resolved]||[]}
 function upstreamSelectHtml(selected){const names=Object.keys(upstreamData).sort();if(names.length===0)return '<select data-field="upstream" class="m-select" disabled><option value="">（未配置上游）</option></select>';let h='<select data-field="upstream" class="m-select" onchange="onAliasUpstreamChange(this)"><option value="">-- 选择上游 --</option>';for(const name of names){h+='<option value="'+esc(name)+'"'+(selected===name?' selected':'')+'>'+esc(name)+'</option>'}h+='</select>';return h}
@@ -9841,6 +10925,16 @@ function renderEffortTable(){const list=document.getElementById('effortList');co
 function addEffortRow(){collectEfforts();const details=document.getElementById('reasoningEffortDetails');details.open=true;const list=document.getElementById('effortList');const empty=list.querySelector('.effort-empty');if(empty)empty.remove();list.insertAdjacentHTML('beforeend',effortRowHtml('',''));const rows=list.querySelectorAll('.effort-row');const input=rows.length?rows[rows.length-1].querySelector('[data-field="key"]'):null;if(input)input.focus()}
 function delEffort(btn){const row=btn.closest('.effort-row');if(row)row.remove();collectEfforts();renderEffortTable()}
 function collectEfforts(){const r={};document.querySelectorAll('#effortList .effort-row').forEach(row=>{const k=row.querySelector('[data-field="key"]'),v=row.querySelector('[data-field="val"]');if(k&&k.value.trim())r[k.value.trim()]=v?v.value.trim():''});effortData=r;updateEffortSummary();return r}
+function genClientKey(){const b=new Uint8Array(24);crypto.getRandomValues(b);let s='sk-';for(const x of b)s+=x.toString(16).padStart(2,'0');return s}
+function clientKeyRowHtml(name,key){return '<tr><td><input value="'+esc(name||'')+'" data-field="name" placeholder="例如: 我的电脑 / 同事 A"></td><td><input value="'+esc(key||'')+'" data-field="key" placeholder="点击“生成密钥”或填写自定义密钥"></td><td><button class="btn btn-secondary" onclick="copyClientKey(this)">复制</button><button class="btn btn-secondary" onclick="regenClientKey(this)">重新生成</button><button class="btn btn-danger" onclick="delClientKey(this)">删除</button></td></tr>'}
+function renderClientKeysTable(){const tb=document.querySelector('#clientKeysTable tbody');if(!tb)return;if(!clientKeysData.length){tb.innerHTML='<tr><td colspan="3" class="empty-hint">未配置密钥（当前开放访问）</td></tr>';return}tb.innerHTML=clientKeysData.map(k=>clientKeyRowHtml(k.name,k.key)).join('')}
+function readClientKeyRows(){return [...document.querySelectorAll('#clientKeysTable tbody tr')].filter(tr=>tr.querySelector('[data-field="key"]')).map(tr=>({name:((tr.querySelector('[data-field="name"]')||{}).value||'').trim(),key:((tr.querySelector('[data-field="key"]')||{}).value||'').trim()}))}
+function collectClientKeys(){const tb=document.querySelector('#clientKeysTable tbody');if(!tb)return clientKeysData;const hasRows=!!tb.querySelector('[data-field="key"]');if(!hasRows&&!tb.querySelector('.empty-hint'))return clientKeysData;clientKeysData=readClientKeyRows().filter(k=>k.name||k.key);return clientKeysData}
+function addClientKeyRow(){collectClientKeys();const tb=document.querySelector('#clientKeysTable tbody');if(tb.querySelector('.empty-hint'))tb.innerHTML='';clientKeysData.push({name:'',key:genClientKey()});renderClientKeysTable();const rows=tb.querySelectorAll('tr');const input=rows.length?rows[rows.length-1].querySelector('[data-field="name"]'):null;if(input)input.focus();markConfigDirty()}
+function addCustomClientKeyRow(){collectClientKeys();const tb=document.querySelector('#clientKeysTable tbody');if(tb.querySelector('.empty-hint'))tb.innerHTML='';clientKeysData.push({name:'',key:''});renderClientKeysTable();const rows=tb.querySelectorAll('tr');const input=rows.length?rows[rows.length-1].querySelector('[data-field="name"]'):null;if(input)input.focus();markConfigDirty()}
+function regenClientKey(btn){const tr=btn.closest('tr');const k=tr&&tr.querySelector('[data-field="key"]');if(!k)return;k.value=genClientKey();k.dispatchEvent(new Event('input',{bubbles:true}))}
+function copyClientKey(btn){const tr=btn.closest('tr');const k=tr&&tr.querySelector('[data-field="key"]');if(!k)return;const v=k.value.trim();if(!v){showToast('密钥为空','error');return}const done=()=>showToast('已复制密钥','success');const fallback=()=>{k.select();try{document.execCommand('copy');done()}catch(e){showToast('复制失败，请手动选择复制','error')}};if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(v).then(done).catch(fallback)}else{fallback()}}
+function delClientKey(btn){const row=btn.closest('tr');if(row)row.remove();const tb=document.querySelector('#clientKeysTable tbody');if(tb&&!tb.querySelector('tr'))tb.innerHTML='<tr><td colspan="3" class="empty-hint">未配置密钥（当前开放访问）</td></tr>';collectClientKeys();renderClientKeysTable();markConfigDirty()}
 function renderSocks5Table(){const tb=document.querySelector('#socks5Table tbody');if(!socks5Data.length){tb.innerHTML='<tr><td colspan="5" class="empty-hint">暂无代理配置</td></tr>';return}tb.innerHTML=socks5Data.map((p,i)=>'<tr><td><input value="'+esc(p.name||'')+'" data-field="name" onchange="syncSocks5AliasOptions()"></td><td><input value="'+esc(p.addr)+'" data-field="addr" placeholder="例如: 127.0.0.1:1080" onchange="syncSocks5AliasOptions()"></td><td><input value="'+esc(p.username||'')+'" data-field="username" onchange="syncSocks5AliasOptions()"></td><td><input value="'+esc(p.password||'')+'" data-field="password" type="password"></td><td><button class="btn btn-danger" onclick="delSocks5('+i+')">删除</button></td></tr>').join('')}
 // Row edits work on the table snapshot including blank rows, so a just-added empty row survives and
 // deleting the last row really empties the list.
@@ -9854,12 +10948,179 @@ function readSocks5Table(){const rows=[...document.querySelectorAll('#socks5Tabl
 // genuinely empty; both mean "use socks5Data", which renderSocks5Table keeps in step with the table.
 function collectSocks5(){const r=readSocks5Table();if(r)socks5Data=r;else if(document.querySelector('#socks5Table tbody .empty-hint'))socks5Data=[];return socks5Data}
 function syncSocks5AliasOptions(){collectAliases();collectSocks5();renderAliasTable()}
-async function saveConfig(section){const aliasRows=[...document.querySelectorAll('#aliasTable tbody tr')];if(aliasRows.some(tr=>{const k=tr.querySelector('[data-field="key"]');return k&&!k.value.trim()})){showToast('存在别名（请求名）为空的行，请填写后再保存','error');return}const dupCheck={};for(const tr of aliasRows){const k=tr.querySelector('[data-field="key"]');const key=k?k.value.trim():'';if(key){if(dupCheck[key]){showToast('存在重复的别名「'+key+'」，请修改后再保存','error');return}dupCheck[key]=true}}const proxyRows=[...document.querySelectorAll('#socks5Table tbody tr')].filter(tr=>tr.querySelector('[data-field="addr"]'));const proxySeen={};for(let i=0;i<proxyRows.length;i++){const f=n=>((proxyRows[i].querySelector('[data-field="'+n+'"]')||{}).value||'').trim();const addr=f('addr');if(!addr){if(f('name')||f('username')||f('password')){showToast('SOCKS5 代理第 '+(i+1)+' 行未填写地址，请填写或删除该行','error');return}continue}const ref=proxyRef({addr,username:f('username')});if(proxySeen[ref]){showToast('SOCKS5 代理第 '+(i+1)+' 行与第 '+proxySeen[ref]+' 行的地址和用户名都相同（'+ref+'），同一地址的多个代理需要使用不同的用户名','error');return}proxySeen[ref]=i+1}collectAliases();collectUpstreams();collectEfforts();collectSocks5();const cfg={model_alias:aliasData,reasoning_effort_map:effortData,socks5_proxies:socks5Data,upstreams:upstreamData};const label=section||'配置';try{const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});if(!r.ok)throw new Error(await r.text());showToast(label+'已保存','success');loadConfig()}catch(e){showToast(label+'保存失败: '+e.message,'error')}}
+async function saveConfig(){const aliasRows=[...document.querySelectorAll('#aliasTable tbody tr')];if(aliasRows.some(tr=>{const k=tr.querySelector('[data-field="key"]');return k&&!k.value.trim()})){showToast('存在别名（请求名）为空的行，请填写后再保存','error');return}const dupCheck={};for(const tr of aliasRows){const k=tr.querySelector('[data-field="key"]');const key=k?k.value.trim():'';if(key){if(dupCheck[key]){showToast('存在重复的别名「'+key+'」，请修改后再保存','error');return}dupCheck[key]=true}}const ckRows=readClientKeyRows();const ckSeen={},ckNames={};for(let i=0;i<ckRows.length;i++){const {name,key}=ckRows[i];if(!name&&!key)continue;if(!name){showToast('API 密钥第 '+(i+1)+' 行未填写名称','error');return}if(!key){showToast('API 密钥第 '+(i+1)+' 行未填写密钥','error');return}if(ckSeen[key]){showToast('API 密钥第 '+(i+1)+' 行与第 '+ckSeen[key]+' 行的密钥重复','error');return}ckSeen[key]=i+1;if(ckNames[name]){showToast('API 密钥第 '+(i+1)+' 行与第 '+ckNames[name]+' 行的名称重复','error');return}ckNames[name]=i+1}const proxyRows=[...document.querySelectorAll('#socks5Table tbody tr')].filter(tr=>tr.querySelector('[data-field="addr"]'));const proxySeen={};for(let i=0;i<proxyRows.length;i++){const f=n=>((proxyRows[i].querySelector('[data-field="'+n+'"]')||{}).value||'').trim();const addr=f('addr');if(!addr){if(f('name')||f('username')||f('password')){showToast('SOCKS5 代理第 '+(i+1)+' 行未填写地址，请填写或删除该行','error');return}continue}const ref=proxyRef({addr,username:f('username')});if(proxySeen[ref]){showToast('SOCKS5 代理第 '+(i+1)+' 行与第 '+proxySeen[ref]+' 行的地址和用户名都相同（'+ref+'），同一地址的多个代理需要使用不同的用户名','error');return}proxySeen[ref]=i+1}collectAliases();collectUpstreams();collectEfforts();collectSocks5();collectClientKeys();const cfg={model_alias:aliasData,reasoning_effort_map:effortData,socks5_proxies:socks5Data,upstreams:upstreamData,client_keys:clientKeysData};try{const r=await adminFetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});if(!r.ok)throw new Error(await r.text());showToast('配置已保存','success');loadConfig()}catch(e){showToast('配置保存失败: '+e.message,'error')}}
 function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML.replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
 function showToast(msg,t){const e=document.getElementById('toast');e.textContent=msg;e.className=t+' show';clearTimeout(e._tid);e._tid=setTimeout(()=>e.classList.remove('show'),2500)}
-async function resetStats(){if(!confirm('确认清空所有 Token 统计？\n此操作不可撤销。'))return;const s=document.getElementById('resetStatus');s.textContent='清空中...';try{const r=await fetch('/api/stats',{method:'DELETE'});if(!r.ok)throw new Error(await r.text());document.getElementById('statsContent').innerHTML='<div class="empty-hint">暂无数据</div>';s.textContent='已清空';setTimeout(()=>s.textContent='',2000)}catch(e){s.textContent='失败: '+e.message}}
-async function loadStats(){try{const r=await fetch('/api/stats');const d=await r.json();const dm=d.daily?d.daily.models||{}:{};const dk=Object.keys(dm);const hist=d.history||[];let h='';const cols='<th>模型</th><th>请求数</th><th>输入 Token</th><th>输出 Token</th><th>总计 Token</th>';function row(k,m){return '<tr><td>'+esc(k)+'</td><td>'+fmt(m.request_count)+'</td><td>'+fmt(m.prompt_tokens)+'</td><td>'+fmt(m.completion_tokens)+'</td><td>'+fmt(m.total_tokens)+'</td></tr>'}function sumRow(label,models){let r=0,p=0,c=0,t=0;for(const k in models){const m=models[k];if(!m)continue;r+=m.request_count;p+=m.prompt_tokens;c+=m.completion_tokens;t+=m.total_tokens}return '<tr style="font-weight:600"><td>'+label+'</td><td>'+fmt(r)+'</td><td>'+fmt(p)+'</td><td>'+fmt(c)+'</td><td>'+fmt(t)+'</td></tr>'}if(d.daily&&d.daily.date){h+='<div style="margin-bottom:16px;padding:10px 14px;background:var(--accent);color:#fff;border-radius:8px;font-size:13px">📊 今日统计 ('+esc(d.daily.date)+')：请求 '+fmt(d.daily.total_requests)+' 次</div>'}if(dk.length>0){h+='<h3 style="font-size:14px;font-weight:600;margin:0 0 8px">今日模型用量</h3><table class="tbl"><thead><tr>'+cols+'</tr></thead><tbody>';for(const k of dk){if(dm[k])h+=row(k,dm[k])}h+=sumRow('今日合计',dm);h+='</tbody></table>'}if(hist.length>0){h+='<hr style="border:none;border-top:1px solid var(--border);margin:20px 0">';const recent=hist.slice(0,7);h+='<h3 style="font-size:14px;font-weight:600;margin:0 0 8px">最近 '+recent.length+' 天</h3><table class="tbl"><thead><tr><th>日期</th><th>请求数</th><th>输入 Token</th><th>输出 Token</th><th>总计 Token</th></tr></thead><tbody>';for(const day of recent){let r=0,p=0,c=0,t=0;for(const k in day.models||{}){const m=day.models[k];if(!m)continue;r+=m.request_count;p+=m.prompt_tokens;c+=m.completion_tokens;t+=m.total_tokens}h+='<tr><td>'+esc(day.date)+'</td><td>'+fmt(r)+'</td><td>'+fmt(p)+'</td><td>'+fmt(c)+'</td><td>'+fmt(t)+'</td></tr>'}h+='</tbody></table>';if(hist.length>7){const all={};for(const day of hist){for(const k in day.models||{}){const m=day.models[k];if(!m)continue;if(!all[k])all[k]={request_count:0,prompt_tokens:0,completion_tokens:0,total_tokens:0};all[k].request_count+=m.request_count;all[k].prompt_tokens+=m.prompt_tokens;all[k].completion_tokens+=m.completion_tokens;all[k].total_tokens+=m.total_tokens}}h+='<h3 style="font-size:14px;font-weight:600;margin:16px 0 8px">近 '+hist.length+' 天模型汇总</h3><table class="tbl"><thead><tr>'+cols+'</tr></thead><tbody>';for(const k of Object.keys(all).sort())h+=row(k,all[k]);h+=sumRow('合计',all);h+='</tbody></table>'}}if(!dk.length&&!hist.length)h='<div class="empty-hint">暂无数据</div>';document.getElementById('statsContent').innerHTML=h}catch(e){document.getElementById('statsContent').innerHTML='<div class="empty-hint">加载失败</div>'}}
-function fmt(n){return n.toString().replace(/\B(?=(\d{3})+(?!\d))/g,',')}window.onload=function(){loadConfig();loadStats()};setInterval(loadStats,5000);document.addEventListener('visibilitychange',function(){if(!document.hidden)loadStats()});
+async function askConfirmation(title,description,action){
+  const dialog=document.getElementById('confirmDialog');
+  if(dialog.open)return false;
+  document.getElementById('confirmTitle').textContent=title;
+  document.getElementById('confirmDescription').textContent=description;
+  document.getElementById('confirmAction').textContent=action;
+  dialog.returnValue='';
+  dialog.showModal();
+  await new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
+  return dialog.returnValue==='confirm';
+}
+async function resetStats(btn){
+  if(btn.disabled||!await askConfirmation('清空 Token 统计？','这会删除所有 Token 统计记录，且无法撤销。','确认清空'))return;
+  const label=btn.textContent;
+  btn.disabled=true;
+  btn.textContent='清空中…';
+  try{
+    const response=await adminFetch('/api/stats',{method:'DELETE'});
+    if(!response.ok)throw new Error((await response.text()).trim()||('HTTP '+response.status));
+    showToast('Token 统计已清空','success');
+  }catch(e){
+    showToast('清空统计失败：'+e.message,'error');
+  }finally{
+    btn.textContent=label;
+    btn.disabled=false;
+  }
+}
+function renderStats(d){const today=d.today||null,yesterday=d.yesterday||null,yDate=d.yesterday_date||'',recent=Array.isArray(d.recent)?d.recent.slice(0,7):[];const cols='<th>模型</th><th>请求数</th><th>输入 Token</th><th>输出 Token</th><th>总计 Token</th>';function row(k,m){return '<tr><td>'+esc(k)+'</td><td>'+fmt(m.request_count)+'</td><td>'+fmt(m.prompt_tokens)+'</td><td>'+fmt(m.completion_tokens)+'</td><td>'+fmt(m.total_tokens)+'</td></tr>'}function sumRow(label,models){let r=0,p=0,c=0,t=0;for(const k in models){const m=models[k];if(!m)continue;r+=m.request_count;p+=m.prompt_tokens;c+=m.completion_tokens;t+=m.total_tokens}return '<tr style="font-weight:600"><td>'+label+'</td><td>'+fmt(r)+'</td><td>'+fmt(p)+'</td><td>'+fmt(c)+'</td><td>'+fmt(t)+'</td></tr>'}function detailSection(date,day){const dm=(day&&day.models)||{},ks=Object.keys(dm);let s='<div class="stats-header"><div><span class="inline-status" style="font-size:12px">'+esc(date||'')+' · 请求 '+fmt(day?day.total_requests:0)+' 次</span></div></div>';if(!ks.length){s+='<div class="empty-hint">暂无数据</div>';return s}s+='<table class="tbl"><thead><tr>'+cols+'</tr></thead><tbody>';for(const k of ks)if(dm[k])s+=row(k,dm[k]);s+=sumRow('合计',dm)+'</tbody></table>';return s}let h='';h+='<div style="margin-bottom:16px;padding:10px 14px;background:var(--accent);color:#fff;border-radius:8px;font-size:13px">📊 今日统计 ('+esc((today&&today.date)||'')+')：请求 '+fmt(today?today.total_requests:0)+' 次</div>';h+='<h3 style="font-size:14px;font-weight:600;margin:0 0 8px">今日详细统计</h3>'+detailSection((today&&today.date)||'',today);h+='<hr style="border:none;border-top:1px solid var(--border);margin:20px 0">';h+='<h3 style="font-size:14px;font-weight:600;margin:0 0 8px">昨日详细统计</h3>'+detailSection(yDate||(yesterday&&yesterday.date)||'',yesterday);h+='<hr style="border:none;border-top:1px solid var(--border);margin:20px 0">';h+='<h3 style="font-size:14px;font-weight:600;margin:0 0 8px">最近 7 天统计</h3>';if(recent.length){h+='<table class="tbl"><thead><tr><th>日期</th><th>请求数</th><th>输入 Token</th><th>输出 Token</th><th>总计 Token</th></tr></thead><tbody>';for(const day of recent){let rq=0,p=0,c=0,t=0;for(const k in day.models||{}){const m=day.models[k];if(!m)continue;rq+=m.request_count;p+=m.prompt_tokens;c+=m.completion_tokens;t+=m.total_tokens}h+='<tr><td>'+esc(day.date)+'</td><td>'+fmt(rq)+'</td><td>'+fmt(p)+'</td><td>'+fmt(c)+'</td><td>'+fmt(t)+'</td></tr>'}h+='</tbody></table>'}else{h+='<div class="empty-hint">暂无最近 7 天数据</div>'}document.getElementById('statsContent').innerHTML=h}
+function fmt(n){return n.toString().replace(/\B(?=(\d{3})+(?!\d))/g,',')}
+
+const requestStates={
+  preparing:'准备请求',awaiting_upstream:'等待上游',receiving:'接收响应',
+  streaming:'流式输出',rate_limited:'限流冷却',retry_wait:'等待重试'
+};
+let dashboardEvents=null;
+let dashboardRetry=0;
+let dashboardRecovering=false;
+let dashboardClock=0;
+let liveRequestTimes=[];
+function setEventsStatus(state,label){
+  const badge=document.getElementById('eventsStatus');
+  badge.dataset.state=state;badge.textContent=label;
+}
+function formatElapsed(ms){
+  const seconds=Math.floor(Math.max(0,ms)/1000);
+  if(seconds<60)return seconds+' 秒';
+  if(seconds<3600)return Math.floor(seconds/60)+' 分 '+seconds%60+' 秒';
+  return Math.floor(seconds/3600)+' 时 '+Math.floor(seconds%3600/60)+' 分';
+}
+function updateRequestTimes(){
+  const now=Date.now()+dashboardClock;
+  for(const {entry,elapsed,retry} of liveRequestTimes){
+    elapsed.textContent=formatElapsed(now-entry.started_at);
+    if(retry)retry.textContent=entry.retry_at>now?' · '+Math.ceil((entry.retry_at-now)/1000)+' 秒':' · 等待重试';
+  }
+}
+function renderActiveRequests(snapshot){
+  const rows=snapshot.requests;
+  const root=document.getElementById('activeRequestsContent');
+  dashboardClock=snapshot.now-Date.now();liveRequestTimes=[];
+  document.getElementById('activeRequestCount').textContent=fmt(rows.length)+' 个';
+  if(!rows.length){
+    root.innerHTML='<div class="empty-hint">当前没有正在处理的请求</div>';return;
+  }
+  root.innerHTML='<table id="liveRequestTable" class="tbl"><thead><tr><th scope="col">模型</th><th scope="col">来源</th><th scope="col">接口</th><th scope="col">上游</th><th scope="col">状态</th><th scope="col">耗时</th></tr></thead><tbody></tbody></table>';
+  const tbody=root.querySelector('tbody');
+  for(const entry of rows){
+    const row=tbody.insertRow();
+    const model=row.insertCell();
+    model.className='live-mono';model.textContent=entry.alias||entry.model;
+    if(entry.model!==entry.alias){
+      const actual=document.createElement('span');
+      actual.className='live-secondary';actual.textContent=entry.model;
+      model.appendChild(actual);
+    }
+    const source=row.insertCell();
+    source.className='live-mono';source.textContent=entry.ip;
+    if(entry.client_name){
+      const client=document.createElement('span');
+      client.className='live-secondary';client.textContent=entry.client_name;
+      source.appendChild(client);
+    }
+    const endpoint=row.insertCell();
+    endpoint.className='live-mono';endpoint.textContent=entry.endpoint;
+    if(entry.stream){
+      const mode=document.createElement('span');
+      mode.className='live-secondary';mode.textContent='SSE';
+      endpoint.appendChild(mode);
+    }
+    row.insertCell().textContent=entry.upstream||'—';
+    const status=row.insertCell();
+    status.className=entry.retry_at?'live-waiting':entry.state==='streaming'?'live-active':'';
+    status.textContent=Object.hasOwn(requestStates,entry.state)?requestStates[entry.state]:'处理中';
+    let retry=null;
+    if(entry.retry_at){
+      retry=document.createElement('span');status.appendChild(retry);
+    }
+    const elapsed=row.insertCell();
+    liveRequestTimes.push({entry,elapsed,retry});
+  }
+  updateRequestTimes();
+}
+function scheduleDashboardReconnect(delay=2000){
+  if(document.hidden||dashboardEvents||dashboardRetry)return;
+  dashboardRetry=setTimeout(()=>{
+    dashboardRetry=0;
+    recoverDashboardEvents();
+  },delay);
+}
+async function recoverDashboardEvents(){
+  if(document.hidden||dashboardEvents||dashboardRecovering)return;
+  dashboardRecovering=true;
+  try{
+    const status=await checkAdminSession();
+    if(document.hidden||dashboardEvents)return;
+    if(status==='invalid'){
+      window.location.assign('/login');
+      return;
+    }
+    if(status==='valid'){
+      connectDashboardEvents();
+      return;
+    }
+    setEventsStatus('offline','实时连接中断，正在重试…');
+    scheduleDashboardReconnect();
+  }finally{
+    dashboardRecovering=false;
+  }
+}
+function connectDashboardEvents(){
+  if(dashboardEvents)return;
+  setEventsStatus('connecting','连接中…');
+  const events=new EventSource('/api/events');
+  dashboardEvents=events;
+  events.addEventListener('open',()=>setEventsStatus('connected','实时连接'));
+  events.addEventListener('requests',event=>renderActiveRequests(JSON.parse(event.data)));
+  events.addEventListener('stats',event=>renderStats(JSON.parse(event.data)));
+  events.addEventListener('session-ended',()=>{
+    if(dashboardEvents!==events)return;
+    events.close();
+    dashboardEvents=null;
+    setEventsStatus('offline','实时连接已关闭，正在检查登录状态…');
+    scheduleDashboardReconnect(0);
+  });
+  events.addEventListener('error',()=>{
+    if(dashboardEvents!==events)return;
+    if(events.readyState===EventSource.CLOSED){
+      events.close();dashboardEvents=null;
+      setEventsStatus('offline','实时连接中断，正在重试…');
+      scheduleDashboardReconnect();
+      return;
+    }
+    setEventsStatus('offline','连接中断，正在重连…');
+  });
+}
+window.addEventListener('load',()=>{
+  loadConfig();connectDashboardEvents();
+  setInterval(updateRequestTimes,1000); // 本地更新耗时和倒计时，无网络请求
+});
+window.addEventListener('pagehide',()=>{
+  clearTimeout(dashboardRetry);dashboardRetry=0;
+  if(dashboardEvents){dashboardEvents.close();dashboardEvents=null}
+});
+window.addEventListener('pageshow',event=>{if(event.persisted)recoverDashboardEvents()});
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden&&!dashboardEvents){
+    clearTimeout(dashboardRetry);dashboardRetry=0;
+    recoverDashboardEvents();
+  }
+});
 </script>
 </body>
 </html>`
@@ -9873,11 +11134,11 @@ func main() {
 	flag.BoolVar(&debugMode, "debug", false, "启用调试日志")
 	flag.Parse()
 
-	cfg := loadConfig(configPath)
-	applyConfig(cfg)
-	if err := saveConfig(configPath, cfg); err != nil {
-		log.Printf("警告: 无法保存配置: %v", err)
+	cfg, err := loadOrCreateConfig(configPath)
+	if err != nil {
+		log.Fatalf("加载配置 %s 失败: %v", configPath, err)
 	}
+	applyConfig(cfg)
 
 	loadTokenStats()
 	log.Printf("配置已从 %s 加载", configPath)
@@ -9887,6 +11148,14 @@ func main() {
 	log.Printf("上游:     %d 个", getConfiguredUpstreamCount())
 	log.Printf("模型：  %d 个自定义模型", countConfiguredModels())
 	log.Printf("别名：  %d", len(modelAlias))
+	configMu.RLock()
+	keyCount := len(clientKeys)
+	configMu.RUnlock()
+	if keyCount > 0 {
+		log.Printf("客户端密钥: %d 个（已启用校验）", keyCount)
+	} else {
+		log.Printf("客户端密钥: 未配置（/v1/* 开放访问）")
+	}
 
 	if adminPassword != "" {
 		log.Printf("管理面板: http://localhost:%s/ （密码认证已启用）", port)
@@ -9895,16 +11164,18 @@ func main() {
 	}
 	log.Printf("===================")
 	startStatsSaver()
-	http.HandleFunc("/v1/chat/completions", chatCompletionsHandler)
-	http.HandleFunc("/v1/images/generations", imagesGenerationsHandler)
-	http.HandleFunc("/v1/images/edits", imagesEditsHandler)
-	http.HandleFunc("/v1/responses", responsesHandler)
-	http.HandleFunc("/v1/messages", anthropicMessagesHandler)
-	http.HandleFunc("/v1/models", listModelsHandler)
+	http.HandleFunc("/v1/chat/completions", requireClientKey(chatCompletionsHandler))
+	http.HandleFunc("/v1/images/generations", requireClientKey(imagesGenerationsHandler))
+	http.HandleFunc("/v1/images/edits", requireClientKey(imagesEditsHandler))
+	http.HandleFunc("/v1/responses", requireClientKey(responsesHandler))
+	http.HandleFunc("/v1/messages", requireClientKey(anthropicMessagesHandler))
+	http.HandleFunc("/v1/models", requireClientKey(listModelsHandler))
 	http.HandleFunc("/login", loginHandler)
 	http.HandleFunc("/logout", logoutHandler)
+	http.HandleFunc("/api/session", adminSessionHandler)
 	http.HandleFunc("/api/config", requireAuth(adminConfigHandler))
 	http.HandleFunc("/api/stats", requireAuth(adminStatsHandler))
+	http.HandleFunc("/api/events", adminEventsHandler)
 	http.HandleFunc("/api/reload", requireAuth(reloadHandler))
 	http.HandleFunc("/api/upstream/test", requireAuth(upstreamModelTestHandler))
 	http.HandleFunc("/api/upstream/models", requireAuth(upstreamModelsHandler))
