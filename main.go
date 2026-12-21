@@ -373,17 +373,17 @@ func nextUpstreamAPIKeyIndex(name string, total int) int {
 	return idx
 }
 
-// KeyMode 取值：默认（空）为顺序循环，failover 为"故障后才切换"。
+// KeyMode 取值：默认（空）为故障后切换，round_robin 为顺序循环。
 const (
 	KeyModeRoundRobin = "round_robin"
 	KeyModeFailover   = "failover"
 )
 
 func upstreamKeyMode(upstream *UpstreamConfig) string {
-	if upstream != nil && strings.EqualFold(strings.TrimSpace(upstream.KeyMode), KeyModeFailover) {
-		return KeyModeFailover
+	if upstream != nil && strings.EqualFold(strings.TrimSpace(upstream.KeyMode), KeyModeRoundRobin) {
+		return KeyModeRoundRobin
 	}
-	return KeyModeRoundRobin
+	return KeyModeFailover
 }
 
 // 用实际模型分组，避免某个模型的 429 让其他模型也切换固定 Key。
@@ -942,10 +942,10 @@ func normalizeSingleUpstream(cfg *UpstreamConfig) bool {
 	}
 	cfg.ResponsesReasoningFormat = strings.TrimSpace(cfg.ResponsesReasoningFormat)
 	switch strings.ToLower(strings.TrimSpace(cfg.KeyMode)) {
-	case KeyModeFailover:
-		cfg.KeyMode = KeyModeFailover
+	case KeyModeRoundRobin:
+		cfg.KeyMode = KeyModeRoundRobin
 	default:
-		cfg.KeyMode = "" // 默认顺序循环，保持配置文件干净
+		cfg.KeyMode = "" // 默认故障后切换，保持配置文件干净
 	}
 	if len(cfg.CustomModels) > 0 {
 		cleaned := make([]string, 0, len(cfg.CustomModels))
@@ -1883,8 +1883,8 @@ type UpstreamConfig struct {
 	CustomModels             []string     `json:"custom_models,omitempty"`
 	ResponsesReasoningFormat string       `json:"responses_reasoning_format,omitempty"`
 	// KeyMode 控制多 Key 的使用方式：
-	//   "" / "round_robin"（默认）：每请求按顺序轮换下一把；
-	//   "failover"：固定用当前这把，只有它失败（401/402/429/5xx）才切到下一把并固定下来。
+	//   "" / "failover"（默认）：固定用当前这把，只有它失败（401/402/429/5xx）才切到下一把并固定下来；
+	//   "round_robin"：每请求按顺序轮换下一把。
 	KeyMode string `json:"key_mode,omitempty"`
 	// DisableAnthropicAutoCache 关闭「Anthropic 上游自动 prompt caching」。
 	// 默认关闭(false)即启用自动缓存：请求顶层注入 cache_control，
@@ -10539,12 +10539,27 @@ body::before{content:'';position:fixed;inset:0;background:radial-gradient(900px 
 .live-connection[data-state="connected"]{background:var(--green-dim);color:var(--green)}
 .live-connection[data-state="offline"]{background:var(--orange-dim);color:var(--orange)}
 .live-requests{margin-bottom:18px}
-.live-requests .tbl{min-width:670px}
-.live-requests .tbl td{overflow-wrap:anywhere}
+.live-requests .tbl{min-width:0;table-layout:fixed}
+.live-requests .tbl thead th{height:36px;padding-top:0;padding-bottom:0;vertical-align:middle}
+.live-requests .tbl tbody tr{height:53px}
+.live-requests .tbl td{padding:6px 12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.live-requests .tbl th:nth-child(1){width:24%}
+.live-requests .tbl th:nth-child(2){width:16%}
+.live-requests .tbl th:nth-child(3){width:22%}
+.live-requests .tbl th:nth-child(4){width:16%}
+.live-requests .tbl th:nth-child(5){width:12%}
+.live-requests .tbl th:nth-child(6){width:10%}
 .live-requests .tbl .live-mono{font-family:var(--mono);font-size:11.5px}
-.live-requests .tbl .live-secondary{display:block;color:var(--text-sec);font-size:11px}
+.live-requests .tbl .live-secondary{display:block;color:var(--text-sec);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .live-requests .tbl .live-waiting{color:var(--orange);white-space:nowrap}
 .live-requests .tbl .live-active{color:var(--green)}
+.live-toggle{display:inline-flex;align-items:center;gap:6px;border:none;background:none;padding:0;margin:0;font-family:var(--font);font-size:13px;font-weight:650;color:var(--text);cursor:pointer}
+.live-toggle:hover{color:var(--accent)}
+.live-toggle-arrow{display:inline-block;font-size:11px;line-height:1;color:var(--text-ter);transition:transform .15s}
+.live-toggle[aria-expanded="true"] .live-toggle-arrow{transform:rotate(90deg)}
+.live-requests[hidden]{display:none}
+.live-requests{box-sizing:content-box;height:301px;overflow-y:auto;overflow-x:auto;scrollbar-gutter:stable;overscroll-behavior:contain;overflow-anchor:none}
+.live-requests .empty-hint{height:100%;display:flex;align-items:center;justify-content:center}
 
 /* ---------- 底部操作栏 ---------- */
 .action-bar{position:sticky;bottom:14px;z-index:55;display:flex;align-items:center;gap:12px;margin-top:20px;padding:11px 14px;border:1px solid var(--border);border-radius:14px;background:var(--header-bg);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:var(--shadow)}
@@ -10625,7 +10640,7 @@ body::before{content:'';position:fixed;inset:0;background:radial-gradient(900px 
 </div>
 </div>
 <div class="live-section-heading">
-<h3>正在处理的请求</h3><span id="activeRequestCount" class="live-count">—</span>
+<button type="button" class="live-toggle" id="activeRequestsToggle" aria-expanded="true" aria-controls="activeRequestsContent" onclick="toggleActiveRequests()"><span class="live-toggle-arrow" aria-hidden="true">▸</span><span>正在处理的请求</span></button><span id="activeRequestCount" class="live-count">—</span>
 </div>
 <div id="activeRequestsContent" class="table-wrap live-requests" tabindex="0" role="region" aria-label="正在处理的请求"><div class="empty-hint">正在订阅请求…</div></div>
 <div id="statsContent"><div class="empty-hint">加载中...</div></div>
@@ -10809,8 +10824,8 @@ function apiTypeSelectHtml(selected){const v=selected||'openai';return '<select 
 function upstreamTypeLabel(value){if(value==='anthropic')return 'Anthropic';if(value==='openai-responses')return 'Responses';return 'OpenAI'}
 function nonEmptyLineCount(value){return String(value||'').split(/\r?\n/).map(s=>s.trim()).filter(Boolean).length}
 function customModelCount(value){return String(value||'').split(',').map(s=>s.trim()).filter(Boolean).length}
-function keyModeHtml(value){const failover=value==='failover';return '<select data-field="key_mode"><option value=""'+(!failover?' selected':'')+'>顺序循环（默认）</option><option value="failover"'+(failover?' selected':'')+'>故障后切换</option></select>'} function responsesReasoningFormatHtml(value){const legacy=['reasoning_effort','legacy','legacy_reasoning_effort'].includes(value);return '<select data-field="responses_reasoning_format"><option value=""'+(!legacy?' selected':'')+'>标准 reasoning.effort</option><option value="legacy_reasoning_effort"'+(legacy?' selected':'')+'>兼容 reasoning_effort</option></select>'}
-function upstreamCardHtml(name,up,expanded){up=up||{};const apiType=up.api_type||'openai';const baseURL=up.base_url||'';const apiKey=up.api_key||'';const customModels=(up.custom_models||[]).join(',');const keyCount=nonEmptyLineCount(apiKey);const modelCount=(up.custom_models||[]).length;let h='<details class="upstream-item" data-original-name="'+esc(name||'')+'"'+(expanded?' open':'')+'>';h+='<summary><span class="upstream-summary-name">'+esc(name||'未命名上游')+'</span><span class="upstream-type-badge">'+upstreamTypeLabel(apiType)+'</span><span class="upstream-summary-url">'+esc(baseURL||'尚未配置 Base URL')+'</span><span class="upstream-summary-meta">'+keyCount+' Key · '+modelCount+' 模型</span></summary>';h+='<div class="upstream-body"><div class="upstream-form-grid">';h+='<div class="upstream-field"><label>名称</label><input value="'+esc(name||'')+'" data-field="name" placeholder="例如: main" oninput="updateUpstreamCardSummary(this)" onchange="syncUpstreamOptions()"></div>';h+='<div class="upstream-field"><label>接口类型</label>'+apiTypeSelectHtml(apiType)+'</div>';h+='<div class="upstream-field full"><label>Base URL</label><input value="'+esc(baseURL)+'" data-field="base_url" placeholder="https://example.com/v1" oninput="updateUpstreamCardSummary(this)" onchange="syncUpstreamOptions()"></div>';h+='<div class="upstream-field full"><label>API Key（每行一个）</label><textarea data-field="api_key" placeholder="每行填写一个 API Key" oninput="updateUpstreamCardSummary(this)">'+esc(apiKey)+'</textarea><div class="field-hint">支持填写多个 Key，请求时按顺序轮询。</div><div class="field-hint"><button type="button" class="btn btn-secondary" onclick="dedupeUpstreamKeys(this)">删除重复 Key</button> <span class="key-dedupe-result" role="status"></span></div></div>';h+='<div class="upstream-field full"><label>Key 使用模式</label>'+keyModeHtml(up.key_mode||'')+'<div class="field-hint">顺序循环：每个请求依次使用下一把 Key；故障后切换：固定使用当前 Key，只有它失败（401/402/429/5xx）才切到下一把。</div></div>';h+='<div class="upstream-field full"><label>自定义模型</label><div class="custom-models-row"><input value="'+esc(customModels)+'" data-field="custom_models" placeholder="model-a, model-b" oninput="updateUpstreamCardSummary(this)" onchange="syncUpstreamOptions()"><button type="button" class="btn btn-secondary" onclick="fetchUpstreamModels(this)">获取模型列表</button></div><div class="field-hint">多个模型使用英文逗号分隔；点"获取模型列表"从上游 /models 实时拉取并填入；填入后启动/刷新不再自动拉取。</div>'+modelTestHtml(up.custom_models)+'</div>';h+='<div class="upstream-field full responses-format-field"'+(apiType==='openai-responses'?'':' style="display:none"')+'><label>Responses 推理参数格式</label>'+responsesReasoningFormatHtml(up.responses_reasoning_format||'')+'</div>';h+='<div class="upstream-field full auto-cache-field"'+(apiType==='anthropic'?'':' style="display:none"')+'><label style="display:flex;align-items:center;justify-content:flex-start;gap:8px;margin:0;cursor:pointer;font-size:13px;font-weight:400;color:var(--text);text-transform:none;letter-spacing:0"><input type="checkbox" data-field="disable_anthropic_auto_cache" style="flex:none;width:16px;height:16px;margin:0;accent-color:var(--accent);cursor:pointer"'+(up.disable_anthropic_auto_cache?' checked':'')+'><span>关闭 Anthropic 自动 Prompt Caching</span></label><div class="field-hint">默认启用：网关自动注入 cache_control 断点（tools 末尾 + system 末尾 + 对话末尾），大幅降低多轮对话输入费用与延迟。勾选后不注入，由客户端自行管理缓存断点。</div></div>';h+='</div><div class="upstream-item-actions"><button class="btn btn-danger" onclick="delUpstream(this)">删除此上游</button></div></div></details>';return h}
+function keyModeHtml(value){const roundRobin=value==='round_robin';return '<select data-field="key_mode"><option value=""'+(!roundRobin?' selected':'')+'>故障后切换（默认）</option><option value="round_robin"'+(roundRobin?' selected':'')+'>顺序循环</option></select>'} function responsesReasoningFormatHtml(value){const legacy=['reasoning_effort','legacy','legacy_reasoning_effort'].includes(value);return '<select data-field="responses_reasoning_format"><option value=""'+(!legacy?' selected':'')+'>标准 reasoning.effort</option><option value="legacy_reasoning_effort"'+(legacy?' selected':'')+'>兼容 reasoning_effort</option></select>'}
+function upstreamCardHtml(name,up,expanded){up=up||{};const apiType=up.api_type||'openai';const baseURL=up.base_url||'';const apiKey=up.api_key||'';const customModels=(up.custom_models||[]).join(',');const keyCount=nonEmptyLineCount(apiKey);const modelCount=(up.custom_models||[]).length;let h='<details class="upstream-item" data-original-name="'+esc(name||'')+'"'+(expanded?' open':'')+'>';h+='<summary><span class="upstream-summary-name">'+esc(name||'未命名上游')+'</span><span class="upstream-type-badge">'+upstreamTypeLabel(apiType)+'</span><span class="upstream-summary-url">'+esc(baseURL||'尚未配置 Base URL')+'</span><span class="upstream-summary-meta">'+keyCount+' Key · '+modelCount+' 模型</span></summary>';h+='<div class="upstream-body"><div class="upstream-form-grid">';h+='<div class="upstream-field"><label>名称</label><input value="'+esc(name||'')+'" data-field="name" placeholder="例如: main" oninput="updateUpstreamCardSummary(this)" onchange="syncUpstreamOptions()"></div>';h+='<div class="upstream-field"><label>接口类型</label>'+apiTypeSelectHtml(apiType)+'</div>';h+='<div class="upstream-field full"><label>Base URL</label><input value="'+esc(baseURL)+'" data-field="base_url" placeholder="https://example.com/v1" oninput="updateUpstreamCardSummary(this)" onchange="syncUpstreamOptions()"></div>';h+='<div class="upstream-field full"><label>API Key（每行一个）</label><textarea data-field="api_key" placeholder="每行填写一个 API Key" oninput="updateUpstreamCardSummary(this)">'+esc(apiKey)+'</textarea><div class="field-hint">支持填写多个 Key，默认固定使用当前 Key，失败时自动切换到下一把。</div><div class="field-hint"><button type="button" class="btn btn-secondary" onclick="dedupeUpstreamKeys(this)">删除重复 Key</button> <span class="key-dedupe-result" role="status"></span></div></div>';h+='<div class="upstream-field full"><label>Key 使用模式</label>'+keyModeHtml(up.key_mode||'')+'<div class="field-hint">故障后切换（默认）：固定使用当前 Key，只有它失败（401/402/429/5xx）才切到下一把；顺序循环：每个请求依次使用下一把 Key。</div></div>';h+='<div class="upstream-field full"><label>自定义模型</label><div class="custom-models-row"><input value="'+esc(customModels)+'" data-field="custom_models" placeholder="model-a, model-b" oninput="updateUpstreamCardSummary(this)" onchange="syncUpstreamOptions()"><button type="button" class="btn btn-secondary" onclick="fetchUpstreamModels(this)">获取模型列表</button></div><div class="field-hint">多个模型使用英文逗号分隔；点"获取模型列表"从上游 /models 实时拉取并填入；填入后启动/刷新不再自动拉取。</div>'+modelTestHtml(up.custom_models)+'</div>';h+='<div class="upstream-field full responses-format-field"'+(apiType==='openai-responses'?'':' style="display:none"')+'><label>Responses 推理参数格式</label>'+responsesReasoningFormatHtml(up.responses_reasoning_format||'')+'</div>';h+='<div class="upstream-field full auto-cache-field"'+(apiType==='anthropic'?'':' style="display:none"')+'><label style="display:flex;align-items:center;justify-content:flex-start;gap:8px;margin:0;cursor:pointer;font-size:13px;font-weight:400;color:var(--text);text-transform:none;letter-spacing:0"><input type="checkbox" data-field="disable_anthropic_auto_cache" style="flex:none;width:16px;height:16px;margin:0;accent-color:var(--accent);cursor:pointer"'+(up.disable_anthropic_auto_cache?' checked':'')+'><span>关闭 Anthropic 自动 Prompt Caching</span></label><div class="field-hint">默认启用：网关自动注入 cache_control 断点（tools 末尾 + system 末尾 + 对话末尾），大幅降低多轮对话输入费用与延迟。勾选后不注入，由客户端自行管理缓存断点。</div></div>';h+='</div><div class="upstream-item-actions"><button class="btn btn-danger" onclick="delUpstream(this)">删除此上游</button></div></div></details>';return h}
 function modelTestHtml(models){return '<div class="field-hint">使用当前未保存配置（含 SOCKS5 代理表）测试，每次请求最长 60 秒、限制 256 输出 Token（取决于上游支持），可能产生费用；不验证图片/工具能力。“测试模型”用第一个 Key 检查文本回复；“验证全部 Key”用所选模型为每个 Key 各发一次请求（同时 3 个），完成后可按错误类型勾选删除 Key（可撤销，需保存后生效）；两者都走下方所选出口。“测试全部出口”用第一个 Key 依次经直连和每个代理请求所选模型，比较可用性与速度。</div><div class="custom-models-row" style="margin-top:8px;flex-wrap:wrap"><select data-field="test_proxy" aria-label="测试出口" style="flex:1 1 240px;min-width:0" onfocus="refreshTestProxies(this)">'+testProxyOptionsHtml('')+'</select><button type="button" class="btn btn-secondary" onclick="testUpstreamExits(this)">测试全部出口</button></div><div class="proxy-test-result field-hint" style="max-height:320px;overflow:auto;overflow-wrap:anywhere"></div><div class="field-hint">OpenAI 输出限制参数：<select data-field="test_token_parameter" aria-label="OpenAI 输出限制参数"><option value="max_tokens">max_tokens（通用兼容）</option><option value="max_completion_tokens">max_completion_tokens（新版 OpenAI / 推理模型）</option></select>仅 OpenAI 类型生效；若上游提示参数不支持，可切换后重试。</div><div class="custom-models-row" style="margin-top:8px;flex-wrap:wrap"><select data-field="model_test" aria-label="选择待测模型" style="flex:1 1 240px;min-width:0" onfocus="refreshTestModels(this)">'+testModelOptionsHtml(models)+'</select><button type="button" class="btn btn-secondary" onclick="testUpstreamModel(this)">测试模型</button><button type="button" class="btn btn-secondary" onclick="checkUpstreamKeys(this)">验证全部 Key</button><button type="button" class="btn btn-secondary" onclick="batchTestModels(this)">批量测试模型</button></div><div class="model-test-result field-hint" role="status" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></div><div class="key-check-result field-hint" style="max-height:320px;overflow:auto;overflow-wrap:anywhere"></div><div class="batch-model-result field-hint" style="max-height:400px;overflow:auto;overflow-wrap:anywhere"></div>'}
 // Natural, case-insensitive order so "model-2" sorts before "model-10".
 const modelNameCollator=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
@@ -10848,7 +10863,7 @@ renderUpstreamTable();renderAliasTable();renderEffortTable();renderClientKeysTab
 function renderUpstreamTable(){const list=document.getElementById('upstreamList');const names=Object.keys(upstreamData).sort();list.innerHTML=names.length?names.map(name=>upstreamCardHtml(name,upstreamData[name],false)).join(''):'<div class="upstream-empty">暂无上游配置，请先添加一个上游。</div>';}
 function addUpstreamRow(){collectUpstreams();const list=document.getElementById('upstreamList');const empty=list.querySelector('.upstream-empty');if(empty)empty.remove();list.insertAdjacentHTML('beforeend',upstreamCardHtml('',{api_type:'openai'},true));const cards=list.querySelectorAll('.upstream-item');const input=cards.length?cards[cards.length-1].querySelector('[data-field="name"]'):null;if(input)input.focus()}
 function delUpstream(btn){collectAliases();const card=btn.closest('.upstream-item');if(card)card.remove();collectUpstreams();modelListByUpstream=buildModelListByUpstreamFromCustomModels();const list=document.getElementById('upstreamList');if(!list.querySelector('.upstream-item'))list.innerHTML='<div class="upstream-empty">暂无上游配置，请先添加一个上游。</div>';renderAliasTable()}
-function collectUpstreams(){const r={};document.querySelectorAll('#upstreamList .upstream-item').forEach(card=>{const name=(card.querySelector('[data-field="name"]')||{}).value?.trim()||'';const baseURL=(card.querySelector('[data-field="base_url"]')||{}).value?.trim()||'';if(!name||!baseURL)return;const apiKey=(card.querySelector('[data-field="api_key"]')||{}).value?.trim()||'';const apiType=(card.querySelector('[data-field="api_type"]')||{}).value||'openai';const customRaw=(card.querySelector('[data-field="custom_models"]')||{}).value?.trim()||'';const reasoningFormat=(card.querySelector('[data-field="responses_reasoning_format"]')||{}).value||'';const up={base_url:baseURL,api_type:apiType};if(apiKey)up.api_key=apiKey;if(customRaw)up.custom_models=customRaw.split(',').map(s=>s.trim()).filter(Boolean);if(apiType==='openai-responses'&&reasoningFormat)up.responses_reasoning_format=reasoningFormat;const keyMode=(card.querySelector('[data-field="key_mode"]')||{}).value||'';if(keyMode==='failover')up.key_mode=keyMode;const acCb=card.querySelector('[data-field="disable_anthropic_auto_cache"]');if(acCb&&acCb.checked)up.disable_anthropic_auto_cache=true;r[name]=up;card.dataset.originalName=name});upstreamData=r;return r}
+function collectUpstreams(){const r={};document.querySelectorAll('#upstreamList .upstream-item').forEach(card=>{const name=(card.querySelector('[data-field="name"]')||{}).value?.trim()||'';const baseURL=(card.querySelector('[data-field="base_url"]')||{}).value?.trim()||'';if(!name||!baseURL)return;const apiKey=(card.querySelector('[data-field="api_key"]')||{}).value?.trim()||'';const apiType=(card.querySelector('[data-field="api_type"]')||{}).value||'openai';const customRaw=(card.querySelector('[data-field="custom_models"]')||{}).value?.trim()||'';const reasoningFormat=(card.querySelector('[data-field="responses_reasoning_format"]')||{}).value||'';const up={base_url:baseURL,api_type:apiType};if(apiKey)up.api_key=apiKey;if(customRaw)up.custom_models=customRaw.split(',').map(s=>s.trim()).filter(Boolean);if(apiType==='openai-responses'&&reasoningFormat)up.responses_reasoning_format=reasoningFormat;const keyMode=(card.querySelector('[data-field="key_mode"]')||{}).value||'';if(keyMode==='round_robin')up.key_mode=keyMode;const acCb=card.querySelector('[data-field="disable_anthropic_auto_cache"]');if(acCb&&acCb.checked)up.disable_anthropic_auto_cache=true;r[name]=up;card.dataset.originalName=name});upstreamData=r;return r}
 function updateUpstreamCardSummary(el){const card=el.closest('.upstream-item');if(!card)return;const name=(card.querySelector('[data-field="name"]')||{}).value?.trim()||'';const baseURL=(card.querySelector('[data-field="base_url"]')||{}).value?.trim()||'';const apiType=(card.querySelector('[data-field="api_type"]')||{}).value||'openai';const apiKey=(card.querySelector('[data-field="api_key"]')||{}).value||'';const customRaw=(card.querySelector('[data-field="custom_models"]')||{}).value||'';card.querySelector('.upstream-summary-name').textContent=name||'未命名上游';card.querySelector('.upstream-summary-url').textContent=baseURL||'尚未配置 Base URL';card.querySelector('.upstream-type-badge').textContent=upstreamTypeLabel(apiType);card.querySelector('.upstream-summary-meta').textContent=nonEmptyLineCount(apiKey)+' Key · '+customModelCount(customRaw)+' 模型';const testSel=card.querySelector('[data-field="model_test"]');if(testSel&&el.dataset.field==='custom_models')refreshTestModels(testSel)}
 function onUpstreamTypeChange(sel){const card=sel.closest('.upstream-item');const field=card?card.querySelector('.responses-format-field'):null;if(field)field.style.display=sel.value==='openai-responses'?'':'none';const acf=card?card.querySelector('.auto-cache-field'):null;if(acf)acf.style.display=sel.value==='anthropic'?'':'none';updateUpstreamCardSummary(sel)}
 function syncUpstreamOptions(){const blanks=[...document.querySelectorAll('#aliasTable tbody tr')].filter(tr=>{const k=tr.querySelector('[data-field="key"]');return k&&!k.value.trim()}).length;collectAliases();collectUpstreams();modelListByUpstream=buildModelListByUpstreamFromCustomModels();renderAliasTable();for(let i=0;i<blanks;i++)addAliasRow()}
@@ -10978,7 +10993,8 @@ async function resetStats(btn){
     btn.disabled=false;
   }
 }
-function renderStats(d){const today=d.today||null,yesterday=d.yesterday||null,yDate=d.yesterday_date||'',recent=Array.isArray(d.recent)?d.recent.slice(0,7):[];const cols='<th>模型</th><th>请求数</th><th>输入 Token</th><th>输出 Token</th><th>总计 Token</th>';function row(k,m){return '<tr><td>'+esc(k)+'</td><td>'+fmt(m.request_count)+'</td><td>'+fmt(m.prompt_tokens)+'</td><td>'+fmt(m.completion_tokens)+'</td><td>'+fmt(m.total_tokens)+'</td></tr>'}function sumRow(label,models){let r=0,p=0,c=0,t=0;for(const k in models){const m=models[k];if(!m)continue;r+=m.request_count;p+=m.prompt_tokens;c+=m.completion_tokens;t+=m.total_tokens}return '<tr style="font-weight:600"><td>'+label+'</td><td>'+fmt(r)+'</td><td>'+fmt(p)+'</td><td>'+fmt(c)+'</td><td>'+fmt(t)+'</td></tr>'}function detailSection(date,day){const dm=(day&&day.models)||{},ks=Object.keys(dm);let s='<div class="stats-header"><div><span class="inline-status" style="font-size:12px">'+esc(date||'')+' · 请求 '+fmt(day?day.total_requests:0)+' 次</span></div></div>';if(!ks.length){s+='<div class="empty-hint">暂无数据</div>';return s}s+='<table class="tbl"><thead><tr>'+cols+'</tr></thead><tbody>';for(const k of ks)if(dm[k])s+=row(k,dm[k]);s+=sumRow('合计',dm)+'</tbody></table>';return s}let h='';h+='<div style="margin-bottom:16px;padding:10px 14px;background:var(--accent);color:#fff;border-radius:8px;font-size:13px">📊 今日统计 ('+esc((today&&today.date)||'')+')：请求 '+fmt(today?today.total_requests:0)+' 次</div>';h+='<h3 style="font-size:14px;font-weight:600;margin:0 0 8px">今日详细统计</h3>'+detailSection((today&&today.date)||'',today);h+='<hr style="border:none;border-top:1px solid var(--border);margin:20px 0">';h+='<h3 style="font-size:14px;font-weight:600;margin:0 0 8px">昨日详细统计</h3>'+detailSection(yDate||(yesterday&&yesterday.date)||'',yesterday);h+='<hr style="border:none;border-top:1px solid var(--border);margin:20px 0">';h+='<h3 style="font-size:14px;font-weight:600;margin:0 0 8px">最近 7 天统计</h3>';if(recent.length){h+='<table class="tbl"><thead><tr><th>日期</th><th>请求数</th><th>输入 Token</th><th>输出 Token</th><th>总计 Token</th></tr></thead><tbody>';for(const day of recent){let rq=0,p=0,c=0,t=0;for(const k in day.models||{}){const m=day.models[k];if(!m)continue;rq+=m.request_count;p+=m.prompt_tokens;c+=m.completion_tokens;t+=m.total_tokens}h+='<tr><td>'+esc(day.date)+'</td><td>'+fmt(rq)+'</td><td>'+fmt(p)+'</td><td>'+fmt(c)+'</td><td>'+fmt(t)+'</td></tr>'}h+='</tbody></table>'}else{h+='<div class="empty-hint">暂无最近 7 天数据</div>'}document.getElementById('statsContent').innerHTML=h}
+let lastStatsHtml='';
+function renderStats(d){const today=d.today||null,yesterday=d.yesterday||null,yDate=d.yesterday_date||'',recent=Array.isArray(d.recent)?d.recent.slice(0,7):[];const cols='<th>模型</th><th>请求数</th><th>输入 Token</th><th>输出 Token</th><th>总计 Token</th>';function row(k,m){return '<tr><td>'+esc(k)+'</td><td>'+fmt(m.request_count)+'</td><td>'+fmt(m.prompt_tokens)+'</td><td>'+fmt(m.completion_tokens)+'</td><td>'+fmt(m.total_tokens)+'</td></tr>'}function sumRow(label,models){let r=0,p=0,c=0,t=0;for(const k in models){const m=models[k];if(!m)continue;r+=m.request_count;p+=m.prompt_tokens;c+=m.completion_tokens;t+=m.total_tokens}return '<tr style="font-weight:600"><td>'+label+'</td><td>'+fmt(r)+'</td><td>'+fmt(p)+'</td><td>'+fmt(c)+'</td><td>'+fmt(t)+'</td></tr>'}function detailSection(date,day){const dm=(day&&day.models)||{},ks=Object.keys(dm);let s='<div class="stats-header"><div><span class="inline-status" style="font-size:12px">'+esc(date||'')+' · 请求 '+fmt(day?day.total_requests:0)+' 次</span></div></div>';if(!ks.length){s+='<div class="empty-hint">暂无数据</div>';return s}s+='<table class="tbl"><thead><tr>'+cols+'</tr></thead><tbody>';for(const k of ks)if(dm[k])s+=row(k,dm[k]);s+=sumRow('合计',dm)+'</tbody></table>';return s}let h='';h+='<div style="margin-bottom:16px;padding:10px 14px;background:var(--accent);color:#fff;border-radius:8px;font-size:13px">📊 今日统计 ('+esc((today&&today.date)||'')+')：请求 '+fmt(today?today.total_requests:0)+' 次</div>';h+='<h3 style="font-size:14px;font-weight:600;margin:0 0 8px">今日详细统计</h3>'+detailSection((today&&today.date)||'',today);h+='<hr style="border:none;border-top:1px solid var(--border);margin:20px 0">';h+='<h3 style="font-size:14px;font-weight:600;margin:0 0 8px">昨日详细统计</h3>'+detailSection(yDate||(yesterday&&yesterday.date)||'',yesterday);h+='<hr style="border:none;border-top:1px solid var(--border);margin:20px 0">';h+='<h3 style="font-size:14px;font-weight:600;margin:0 0 8px">最近 7 天统计</h3>';if(recent.length){h+='<table class="tbl"><thead><tr><th>日期</th><th>请求数</th><th>输入 Token</th><th>输出 Token</th><th>总计 Token</th></tr></thead><tbody>';for(const day of recent){let rq=0,p=0,c=0,t=0;for(const k in day.models||{}){const m=day.models[k];if(!m)continue;rq+=m.request_count;p+=m.prompt_tokens;c+=m.completion_tokens;t+=m.total_tokens}h+='<tr><td>'+esc(day.date)+'</td><td>'+fmt(rq)+'</td><td>'+fmt(p)+'</td><td>'+fmt(c)+'</td><td>'+fmt(t)+'</td></tr>'}h+='</tbody></table>'}else{h+='<div class="empty-hint">暂无最近 7 天数据</div>'}if(lastStatsHtml!==h){lastStatsHtml=h;document.getElementById('statsContent').innerHTML=h}}
 function fmt(n){return n.toString().replace(/\B(?=(\d{3})+(?!\d))/g,',')}
 
 const requestStates={
@@ -10989,7 +11005,10 @@ let dashboardEvents=null;
 let dashboardRetry=0;
 let dashboardRecovering=false;
 let dashboardClock=0;
-let liveRequestTimes=[];
+let liveRequestRows=new Map();
+let liveRequestsTable=null;
+let lastRequestsSnapshot=null;
+let activeRequestsCollapsed=false;
 function setEventsStatus(state,label){
   const badge=document.getElementById('eventsStatus');
   badge.dataset.state=state;badge.textContent=label;
@@ -11002,55 +11021,98 @@ function formatElapsed(ms){
 }
 function updateRequestTimes(){
   const now=Date.now()+dashboardClock;
-  for(const {entry,elapsed,retry} of liveRequestTimes){
-    elapsed.textContent=formatElapsed(now-entry.started_at);
-    if(retry)retry.textContent=entry.retry_at>now?' · '+Math.ceil((entry.retry_at-now)/1000)+' 秒':' · 等待重试';
+  for(const rec of liveRequestRows.values()){
+    rec.elapsed.textContent=formatElapsed(now-rec.entry.started_at);
+    if(rec.entry.retry_at){
+      rec.retry.textContent=rec.entry.retry_at>now?' · '+Math.ceil((rec.entry.retry_at-now)/1000)+' 秒':' · 等待重试';
+    }
   }
 }
-function renderActiveRequests(snapshot){
-  const rows=snapshot.requests;
+function setActiveRequestsCollapsed(collapsed,persist){
+  activeRequestsCollapsed=collapsed;
+  if(persist){try{localStorage.setItem('activeRequestsCollapsed',collapsed?'1':'0')}catch(e){}}
   const root=document.getElementById('activeRequestsContent');
-  dashboardClock=snapshot.now-Date.now();liveRequestTimes=[];
+  const btn=document.getElementById('activeRequestsToggle');
+  if(root)root.hidden=collapsed;
+  if(btn)btn.setAttribute('aria-expanded',collapsed?'false':'true');
+  if(!collapsed&&lastRequestsSnapshot)renderActiveRequests(lastRequestsSnapshot,false);
+}
+function toggleActiveRequests(){setActiveRequestsCollapsed(!activeRequestsCollapsed,true)}
+function createActiveRequestRow(entry){
+  const row=document.createElement('tr');
+  row.dataset.requestId=String(entry.id);
+  const modelCell=row.insertCell();modelCell.className='live-mono';
+  const modelMain=document.createElement('span');modelCell.appendChild(modelMain);
+  const modelSub=document.createElement('span');modelSub.className='live-secondary';modelCell.appendChild(modelSub);
+  const sourceCell=row.insertCell();sourceCell.className='live-mono';
+  const sourceMain=document.createElement('span');sourceCell.appendChild(sourceMain);
+  const sourceSub=document.createElement('span');sourceSub.className='live-secondary';sourceCell.appendChild(sourceSub);
+  const endpointCell=row.insertCell();endpointCell.className='live-mono';
+  const endpointMain=document.createElement('span');endpointCell.appendChild(endpointMain);
+  const endpointSub=document.createElement('span');endpointSub.className='live-secondary';endpointCell.appendChild(endpointSub);
+  const upstreamCell=row.insertCell();
+  const statusCell=row.insertCell();
+  const statusMain=document.createElement('span');statusCell.appendChild(statusMain);
+  const retry=document.createElement('span');statusCell.appendChild(retry);
+  const elapsedCell=row.insertCell();
+  return {row,modelMain,modelSub,sourceMain,sourceSub,endpointMain,endpointSub,upstreamCell,statusCell,statusMain,retry,elapsed:elapsedCell,entry};
+}
+function applyActiveRequestRow(rec,entry){
+  rec.modelMain.textContent=entry.alias||entry.model||'';
+  const hasActual=Boolean(entry.model&&entry.model!==entry.alias);
+  rec.modelSub.textContent=hasActual?entry.model:'';
+  rec.modelSub.style.display=hasActual?'':'none';
+  rec.sourceMain.textContent=entry.ip||'-';
+  rec.sourceSub.textContent=entry.client_name||'';
+  rec.sourceSub.style.display=entry.client_name?'':'none';
+  rec.endpointMain.textContent=entry.endpoint||'';
+  rec.endpointSub.textContent=entry.stream?'SSE':'';
+  rec.endpointSub.style.display=entry.stream?'':'none';
+  rec.upstreamCell.textContent=entry.upstream||'—';
+  rec.statusCell.className=entry.retry_at?'live-waiting':entry.state==='streaming'?'live-active':'';
+  rec.statusMain.textContent=Object.hasOwn(requestStates,entry.state)?requestStates[entry.state]:'处理中';
+  rec.retry.textContent='';
+}
+function renderActiveRequests(snapshot,fresh=true){
+  const rows=Array.isArray(snapshot.requests)?snapshot.requests:[];
+  lastRequestsSnapshot=snapshot;
+  if(fresh)dashboardClock=snapshot.now-Date.now();
   document.getElementById('activeRequestCount').textContent=fmt(rows.length)+' 个';
+  if(activeRequestsCollapsed)return;
+  const root=document.getElementById('activeRequestsContent');
   if(!rows.length){
-    root.innerHTML='<div class="empty-hint">当前没有正在处理的请求</div>';return;
+    liveRequestRows=new Map();liveRequestsTable=null;
+    root.innerHTML='<div class="empty-hint">当前没有正在处理的请求</div>';
+    return;
   }
-  root.innerHTML='<table id="liveRequestTable" class="tbl"><thead><tr><th scope="col">模型</th><th scope="col">来源</th><th scope="col">接口</th><th scope="col">上游</th><th scope="col">状态</th><th scope="col">耗时</th></tr></thead><tbody></tbody></table>';
-  const tbody=root.querySelector('tbody');
+  let table=liveRequestsTable;
+  if(!table||!root.contains(table)){
+    root.innerHTML='<table id="liveRequestTable" class="tbl"><thead><tr><th scope="col">模型</th><th scope="col">来源</th><th scope="col">接口</th><th scope="col">上游</th><th scope="col">状态</th><th scope="col">耗时</th></tr></thead><tbody></tbody></table>';
+    table=root.querySelector('#liveRequestTable');
+    liveRequestsTable=table;
+    liveRequestRows=new Map();
+  }
+  const tbody=table.tBodies[0];
+  const seen=new Set();
+  const desired=[];
   for(const entry of rows){
-    const row=tbody.insertRow();
-    const model=row.insertCell();
-    model.className='live-mono';model.textContent=entry.alias||entry.model;
-    if(entry.model!==entry.alias){
-      const actual=document.createElement('span');
-      actual.className='live-secondary';actual.textContent=entry.model;
-      model.appendChild(actual);
+    seen.add(entry.id);
+    let rec=liveRequestRows.get(entry.id);
+    if(!rec){
+      rec=createActiveRequestRow(entry);
+      liveRequestRows.set(entry.id,rec);
     }
-    const source=row.insertCell();
-    source.className='live-mono';source.textContent=entry.ip;
-    if(entry.client_name){
-      const client=document.createElement('span');
-      client.className='live-secondary';client.textContent=entry.client_name;
-      source.appendChild(client);
-    }
-    const endpoint=row.insertCell();
-    endpoint.className='live-mono';endpoint.textContent=entry.endpoint;
-    if(entry.stream){
-      const mode=document.createElement('span');
-      mode.className='live-secondary';mode.textContent='SSE';
-      endpoint.appendChild(mode);
-    }
-    row.insertCell().textContent=entry.upstream||'—';
-    const status=row.insertCell();
-    status.className=entry.retry_at?'live-waiting':entry.state==='streaming'?'live-active':'';
-    status.textContent=Object.hasOwn(requestStates,entry.state)?requestStates[entry.state]:'处理中';
-    let retry=null;
-    if(entry.retry_at){
-      retry=document.createElement('span');status.appendChild(retry);
-    }
-    const elapsed=row.insertCell();
-    liveRequestTimes.push({entry,elapsed,retry});
+    rec.entry=entry;
+    applyActiveRequestRow(rec,entry);
+    desired.push(rec.row);
   }
+  for(const [id,rec] of liveRequestRows){
+    if(!seen.has(id)){rec.row.remove();liveRequestRows.delete(id)}
+  }
+  desired.forEach((row,idx)=>{
+    const cur=tbody.children[idx];
+    if(cur!==row)tbody.insertBefore(row,cur||null);
+  });
   updateRequestTimes();
 }
 function scheduleDashboardReconnect(delay=2000){
@@ -11107,6 +11169,9 @@ function connectDashboardEvents(){
   });
 }
 window.addEventListener('load',()=>{
+  let collapsed=false;
+  try{collapsed=localStorage.getItem('activeRequestsCollapsed')==='1'}catch(e){}
+  if(collapsed)setActiveRequestsCollapsed(true,false);
   loadConfig();connectDashboardEvents();
   setInterval(updateRequestTimes,1000); // 本地更新耗时和倒计时，无网络请求
 });
